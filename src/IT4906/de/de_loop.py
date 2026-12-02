@@ -21,7 +21,7 @@ from uuid import uuid4
 import numpy as np
 
 from .artifacts import write_json
-from .data import DEFAULT_DATASET_ID, PROMPT_RENDER_VERSION, Sample, load_split, render_prompt
+from .data import DEFAULT_DATASET_ID, PROMPT_RENDER_VERSION, Sample, render_prompt, task_samples
 from .evolution_llm import INSTRUCTION_TEMPLATE, EvolutionLLM, parse_final_prompt
 from .fitness import FitnessEvaluator, check_metric_dependencies
 from .progress import progress_stage
@@ -90,6 +90,8 @@ class DERunner:
         dataset_dir = data_cfg.get("dataset_dir")
         dataset_id = data_cfg.get("dataset_id", DEFAULT_DATASET_ID)
         split = data_cfg.get("split", "val")
+        if split == data_cfg.get("test_split", "test"):
+            raise ValueError("Dev and held-out test splits must differ.")
         evolution_cfg = cfg["evolution_llm"]
         target_cfg = resolve_target_config(cfg["target_llm"], evolution_cfg)
         source = {"parquet": str(Path(dataset_dir).resolve())} if dataset_dir else {"hub": dataset_id}
@@ -105,7 +107,9 @@ class DERunner:
         cache_dir = str(self.out_dir / "cache" / data_fingerprint)
         num_samples = int(data_cfg.get("num_samples", 200))
         with progress_stage(f"[data] đọc tối đa {num_samples} mẫu, source={dataset_dir or dataset_id} split={split}"):
-            self.samples: list[Sample] = load_split(dataset_dir, split, num_samples, dataset_id=dataset_id)
+            self.samples: list[Sample] = list(task_samples(data_cfg, split, num_samples))
+        if not self.samples:
+            raise ValueError(f"Empty dev split: {split}")
         self.target = TargetLLM(target_cfg, cache_dir)
         self.fitness = FitnessEvaluator(cfg["fitness"], cache_dir)
         with progress_stage(f"[evolution] khởi tạo provider={evolution_cfg.get('provider', 'openai')}"):
@@ -130,15 +134,18 @@ class DERunner:
     def evaluate_prompt(
         self, prompt_text: str, samples: list[Sample] | None = None, *, progress: str = "[fitness]"
     ) -> dict:
-        """Sinh Findings cho prompt trên toàn bộ dev samples rồi tính fitness (có cache 2 lớp)."""
+        """Generate predictions for the dev examples and score the candidate prompt."""
         samples = samples if samples is not None else self.samples
         pairs = [(render_prompt(prompt_text, s), s) for s in samples]
         cands = self.target.generate_batch(pairs, progress=progress)
-        refs = [s.findings_gt for s in samples]
+        refs = [s.reference for s in samples]
         return self.fitness.score(prompt_text, cands, refs, progress=progress)
 
     def _initialize_population(self) -> list[str]:
-        files = self.cfg["de"]["pool_files"]
+        files = self.cfg["de"].get("pool_files")
+        if files is None:
+            pools = self.cfg["prompt_pool"]
+            files = [pools["human"], pools["gpt"]]
         if self.initial_mode == "human":
             files = files[:1]
         elif self.initial_mode == "gpt":

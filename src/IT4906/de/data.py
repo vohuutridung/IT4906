@@ -1,4 +1,4 @@
-"""Load dữ liệu ViX-Ray (VNMedical_bv175) + render prompt cho target LLM."""
+"""Load ordered task examples and render candidate instructions with their inputs."""
 
 from __future__ import annotations
 
@@ -7,9 +7,10 @@ import os
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
+from itertools import islice
+from pathlib import Path
 from typing import Any
 
-from datasets import load_dataset
 from PIL import Image
 
 DEFAULT_DATASET_ID = "MilitaryHospital175/VNMedical_bv175"
@@ -43,8 +44,20 @@ PROMPT_RENDER_VERSION = "placeholder-alias.v2"
 class Sample:
     idx: int
     meta: dict[str, Any]  # Ages, sex, view, Ghi chú, Kỹ thuật
-    image: Image.Image
-    findings_gt: str
+    image: Image.Image | None
+    findings_gt: str  # Legacy field name used by medical notebook callers.
+    text: str | None = None
+
+    @property
+    def reference(self) -> str:
+        return self.findings_gt
+
+    def identity(self) -> tuple:
+        return (self.idx, self.meta if self.text is None else self.text, self.reference)
+
+    def close_image(self) -> None:
+        if self.image is not None:
+            self.image.close()
 
 
 def find_parquet_files(dataset_dir: str, split: str) -> list[str]:
@@ -58,6 +71,8 @@ def find_parquet_files(dataset_dir: str, split: str) -> list[str]:
         os.path.join(dataset_dir, "data", f"{split}-*.parquet"),
         os.path.join(dataset_dir, f"{split}-*.parquet"),
         os.path.join(dataset_dir, split, "*.parquet"),
+        os.path.join(dataset_dir, f"{split}.parquet"),
+        os.path.join(dataset_dir, "data", f"{split}.parquet"),
     ]
     for pattern in candidates:
         files = sorted(glob.glob(pattern))
@@ -75,18 +90,30 @@ def iter_split(
     num_samples: int | None = None,
     *,
     dataset_id: str = DEFAULT_DATASET_ID,
+    input_column: str | None = None,
+    reference_column: str | None = None,
 ) -> Iterator[Sample]:
     """Đọc lần lượt các mẫu từ Parquet local hoặc stream từ Hugging Face."""
+    from datasets import load_dataset
+
+    if bool(input_column) != bool(reference_column):
+        raise ValueError("Text tasks require both data.input_column and data.reference_column.")
     if dataset_dir:
-        files = find_parquet_files(dataset_dir, split)
-        rows = load_dataset("parquet", data_files={split: files}, split=split)
-        if num_samples is not None:
-            rows = rows.select(range(min(num_samples, len(rows))))
+        csv_file = Path(dataset_dir) / f"{split}.csv"
+        if csv_file.is_file():
+            rows = load_dataset("csv", data_files={split: str(csv_file)}, split=split)
+        else:
+            files = find_parquet_files(dataset_dir, split)
+            rows = load_dataset("parquet", data_files={split: files}, split=split)
     else:
         rows = load_dataset(dataset_id, split=split, streaming=True)
-        if num_samples is not None:
-            rows = rows.take(num_samples)
-    for i, row in enumerate(rows):
+    for i, row in enumerate(islice(rows, num_samples)):
+        if input_column:
+            value, reference = row[input_column], row[reference_column]
+            if not isinstance(value, str) or not isinstance(reference, str):
+                raise ValueError(f"Missing text or reference at {split}[{i}] in {dataset_dir or dataset_id}")
+            yield Sample(i, {}, None, reference.strip(), text=value.strip())
+            continue
         meta = {
             "Ages": str(row["Ages"]),
             "sex": str(row["sex"]),
@@ -100,6 +127,12 @@ def iter_split(
             image=row["image"],
             findings_gt=str(row["findings"]).strip(),
         )
+
+
+def task_samples(data: dict, split: str, limit: int | None) -> Iterator[Sample]:
+    return iter_split(data.get("dataset_dir"), split, limit,
+                      dataset_id=data.get("dataset_id", DEFAULT_DATASET_ID),
+                      input_column=data.get("input_column"), reference_column=data.get("reference_column"))
 
 
 def load_split(
@@ -120,6 +153,8 @@ def render_prompt(template: str, sample: Sample, append_metadata: bool = True) -
     - Nếu template KHÔNG chứa placeholder nào -> nối thêm dòng metadata + câu hỏi
       theo format Stage 1 của paper ViX-Ray.
     """
+    if sample.text is not None:
+        return f"{template.strip()}\n\n{sample.text}"
     meta = dict(sample.meta)
     if _PLACEHOLDER_RE.search(template):
         return substitute_placeholders(template, meta).strip()

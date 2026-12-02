@@ -1,8 +1,8 @@
-# IT4906 — Phân tích dữ liệu X-quang ngực tiếng Việt
+# IT4906 — Tối ưu prompt bằng thuật toán tiến hóa
 
 HF repo: [vohuutridung/IT4906-TTTH](https://huggingface.co/datasets/vohuutridung/IT4906-TTTH)
 
-Project chứa prompt tạo báo cáo `Findings`, script tải dataset VNMedical_bv175, notebook phân tích khám phá dữ liệu và các baseline tối ưu prompt.
+Repo hỗ trợ tối ưu prompt cho hai bài toán: sinh Findings X-quang tiếng Việt trên VNMedical_bv175 và tóm tắt hội thoại tiếng Anh trên SAMSum.
 
 ## Kaggle notebooks
 
@@ -38,11 +38,35 @@ Các shard Parquet sẽ được lưu tại `data/med_findings_gen/VNMedical_bv1
 
 Mở `data/med_findings_gen/EDA/01_vnmedical_data_analysis.ipynb` trong Jupyter hoặc VS Code và chạy các cell từ trên xuống. Notebook đọc các cột metadata/văn bản để tránh nạp ảnh gốc vào bộ nhớ; phần xem ảnh sử dụng mẫu trong `data/med_findings_gen/sample/`.
 
-## Cấu hình
+## Chọn task thực nghiệm
 
-- `configs/de.yaml`: cấu hình pipeline de.
-- `configs/ga.yaml`: cấu hình pipeline ga.
-- **`src/IT4906/de/HANDOVER.md`**: hướng dẫn cài đặt + chạy + bàn giao pipeline DE (đọc cái này trước).
+Chọn task bằng `--task samsum` hoặc `--task med_findings_gen`. Runner ghép profile trong `configs/tasks/` (dataset, split, target, prompt pool, metric) với YAML tương ứng trong `configs/methods/` (DE, RS, HC, APE). `--config` tiếp tục nhận file YAML đầy đủ của các run cũ. Lệnh DE cũ dùng `configs/de.yaml` và thư mục `runs/de`.
+
+### SAMSum
+
+DE chọn prompt trên **200 hội thoại đầu của split validation** trong `knkarthick/samsum`. Mỗi input gồm instruction và trường `dialogue`. Trường `summary` là đáp án để chấm. Prompt thắng được đánh giá trên **toàn bộ split test**. Mặc định chạy target `Qwen/Qwen3.5-4B` local, greedy, tắt thinking. Dùng `--target-provider openai` nếu endpoint phục vụ model với tên `Qwen3.5-4B`.
+
+Fitness bằng `0.5 × (ROUGE-1 F1 + ROUGE-2 F1 + ROUGE-L F1) / 3 + 0.5 × BERTScore F1`. Các ROUGE F1 dùng stemming tiếng Anh và lấy trung bình trên từng hội thoại. BERTScore dùng `roberta-large`, F1 gốc. Output rỗng được 0 điểm trên mẫu đó. Test lưu bốn metric và fitness trong `test_eval/metrics.json`, từng prediction và reference trong `test_eval/predictions.jsonl`.
+
+Chạy từ thư mục gốc trên Kaggle sau bước setup, với Evolution API đã cấu hình.
+
+```bash
+bash deployment/kaggle/run.sh --mode smoke --task samsum --evolution-model-id Qwen3.5-9B
+bash deployment/kaggle/run.sh --mode evolve --task samsum --evolution-model-id Qwen3.5-9B
+bash deployment/kaggle/run.sh --mode evaluate --task samsum
+```
+
+DE dùng pool `data/samsum/prompts.txt` khi `--init-mode human` (mặc định), `prompts_auto.txt` khi `gpt`, và cả hai pool khi `random`, `top` hoặc `bottom`. Kết quả nằm trong `<work-root>/runs/samsum/de` (smoke dùng `de_smoke`). Dùng cùng `--work-root` cho evolve và evaluate. Có thể truyền `--data-root` trỏ đến thư mục chứa `validation.csv` và `test.csv` để đọc SAMSum offline.
+
+Các baseline nhận cùng tên task, mặc định dùng pool GPT. Ví dụ:
+
+```bash
+PYTHONPATH=src python -m IT4906.rs.run_random_search --task samsum
+PYTHONPATH=src python -m IT4906.hc.run_hill_climbing --task samsum --stage validation
+PYTHONPATH=src python -m IT4906.ape.run_ape --task samsum --stage validation
+```
+
+Với HC và APE, chạy lại cùng lệnh với `--stage test` để chấm prompt đã lưu. RS mặc định chạy cả validation và test. Khi thêm dataset tóm tắt khác, tạo một YAML trong `configs/tasks/`, đặt `input_column`, `reference_column`, split, pool và cấu hình chấm tương ứng.
 
 ## Chạy DE trên Kaggle
 

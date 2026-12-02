@@ -1,4 +1,4 @@
-"""Entrypoint: uv run python -m IT4906.de.run_de --config configs/de.yaml [--smoke]
+"""Entrypoint: python -m IT4906.de.run_de --task samsum [--smoke]
 
 --smoke: tối đa 5 sample, quần thể 4 prompt, 1 thế hệ.
 """
@@ -12,6 +12,7 @@ import numpy as np
 import torch
 import yaml
 
+from ..config import add_config_arguments, load_config
 from .de_loop import DERunner
 from .evolution_llm import DEFAULT_EVOLUTION_MODELS
 from .target_llm import DEFAULT_TARGET_MODELS
@@ -42,8 +43,8 @@ def set_seed(seed: int) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="EvoPrompt DE — Medical Findings Generation")
-    parser.add_argument("--config", default="configs/de.yaml")
+    parser = argparse.ArgumentParser(description="EvoPrompt DE")
+    add_config_arguments(parser)
     parser.add_argument("--smoke", action="store_true", help="5 sample × 1 thế hệ")
     parser.add_argument("--val-num-samples", type=int, metavar="N", help="dùng N mẫu đầu của tập validation")
     parser.add_argument("--target-gpus", type=int, choices=(1, 2), help="số GPU chạy Target LLM local")
@@ -73,8 +74,7 @@ def main() -> None:
 
     load_env()
 
-    with open(args.config, encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
+    cfg = load_config(args.config, task=args.task)
 
     for key, value in args.set or []:
         node = cfg
@@ -107,7 +107,8 @@ def main() -> None:
         cfg["de"]["population_size"] = 4
 
     set_seed(int(cfg.get("seed", 5)))
-    out_dir = cfg["de"].get("cache_dir", "runs/de")
+    default_dir = f"runs/{args.task}/de" if args.task else "runs/de"
+    out_dir = cfg["de"].get("cache_dir", default_dir)
     if args.smoke:
         out_dir = out_dir.rstrip("/") + "_smoke"
 

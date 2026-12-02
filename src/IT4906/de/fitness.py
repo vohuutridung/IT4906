@@ -1,11 +1,4 @@
-"""Fitness = weight_bertscore × BERTScore(F1) + weight_rouge × ROUGE-L(F1).
-
-Chốt tạm 2026-11-10 (swappable qua config — ưu tiên đổi được model để so sánh sau):
-- BERTScore model: xlm-roberta-large (multilingual cho tiếng Việt, không cần word segmentation)
-- ROUGE-L: F1 (rouge-score, use_stemmer=False)
-Cache fitness theo (số sample + prompt_text + fingerprint cấu hình metric) => đổi
-metric/model chỉ re-score, KHÔNG chạy lại target LLM (cache generation độc lập với metric).
-"""
+"""Compute BERTScore F1 and the configured ROUGE F1 scores for a generation task."""
 
 from __future__ import annotations
 
@@ -46,10 +39,12 @@ def _metric_fingerprint(cfg: dict) -> str:
         {
             "bertscore_model": cfg.get("bertscore_model"),
             "bertscore_lang": cfg.get("bertscore_lang"),
+            **({"rouge_types": cfg["rouge_types"]} if "rouge_types" in cfg else {}),
             "rouge_type": cfg.get("rouge_type", "rougeL"),
             "use_stemmer": bool(cfg.get("rouge_use_stemmer", False)),
             "w_bertscore": cfg.get("weight_bertscore", 0.7),
             "w_rouge": cfg.get("weight_rouge", 0.3),
+            "zero_empty_predictions": cfg.get("zero_empty_predictions", False),
             "bertscore_bf16": bool(cfg.get("bertscore_bf16", False)),
         },
         sort_keys=True,
@@ -64,15 +59,18 @@ class FitnessEvaluator:
 
         self.bertscore_model: str = cfg["bertscore_model"]
         self.bertscore_lang: str | None = cfg.get("bertscore_lang")
-        self.rouge_type: str = cfg.get("rouge_type", "rougeL")
+        self.rouge_types = cfg.get("rouge_types", [cfg.get("rouge_type", "rougeL")])
+        if not self.rouge_types or len(set(self.rouge_types)) != len(self.rouge_types):
+            raise ValueError("fitness.rouge_types must contain distinct ROUGE metrics.")
         self.use_stemmer: bool = bool(cfg.get("rouge_use_stemmer", False))
         self.w_bertscore: float = float(cfg.get("weight_bertscore", 0.7))
         self.w_rouge: float = float(cfg.get("weight_rouge", 0.3))
+        self.zero_empty_predictions = cfg.get("zero_empty_predictions", False)
         self.batch_size: int = int(cfg.get("batch_size", 32))
         self.bertscore_bf16: bool = bool(cfg.get("bertscore_bf16", False))
         self.device_cfg: str | None = cfg.get("device")  # VD "cuda:1"; None = tự chọn
         self._bertscore = None  # lazy: nạp khi lần đầu tính
-        self._rouge = rouge_scorer.RougeScorer([self.rouge_type], use_stemmer=self.use_stemmer)
+        self._rouge = rouge_scorer.RougeScorer(self.rouge_types, use_stemmer=self.use_stemmer)
         self.fp = _metric_fingerprint(cfg)
         self.cache_path = Path(cache_dir) / f"fitness_cache_{self.fp}.json"
         self.cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -114,46 +112,40 @@ class FitnessEvaluator:
         return "cuda" if n == 1 else "cpu"
 
     def score(self, prompt_text: str, cands: list[str], refs: list[str], *, progress: str = "[fitness]") -> dict:
-        """Trả {"bertscore_f1", "rougeL_f1", "fitness"} đã cache theo prompt."""
-        # Key PHẢI gồm len(refs) (= số dev sample): khoá cũ chỉ sha1(prompt) khiến fitness
-        # chấm trên thang 100 sample được tái dùng âm thầm cho run dev 200 (poison vector
-        # 2026-11-13). Đổi num_samples → key đổi → tự re-score từ gen cache (vài phút),
-        # không bao giờ trộn 2 thang đo vào cùng bảng xếp hạng.
-        # Gồm PROMPT_RENDER_VERSION: key theo prompt GỐC, nên đổi cách render phải tách cache.
-        k = hashlib.sha1(f"{PROMPT_RENDER_VERSION}||{len(refs)}||{prompt_text}".encode("utf-8")).hexdigest()
+        if not refs or len(cands) != len(refs):
+            raise ValueError("Expected matching, nonempty prediction and reference lists.")
+        inputs = [PROMPT_RENDER_VERSION, prompt_text, cands, refs]
+        k = hashlib.sha1(json.dumps(inputs, ensure_ascii=False).encode("utf-8")).hexdigest()
         if k in self.cache:
             print(f"{progress} dùng fitness đã lưu cho {len(refs)} mẫu", flush=True)
             return self.cache[k]
-        # Output rỗng (model không sinh chữ nào) phải bị chấm THẤP chứ không làm crash:
-        # bert_score với chuỗi rỗng gọi tokenizer.build_inputs_with_special_tokens —
-        # API mà transformers 5.x đã gỡ bỏ → AttributeError. Thay placeholder để điểm tự thấp.
-        n_empty = sum(1 for c in cands if not (c and c.strip()))
-        if n_empty:
-            print(
-                f"{progress} cảnh báo: {n_empty}/{len(cands)} output rỗng → chấm thấp "
-                f"(prompt: {prompt_text[:60]}...)"
-            )
-        cands = [c if (c and c.strip()) else "(trống)" for c in cands]
-        refs = [r if (r and r.strip()) else "(trống)" for r in refs]
-        bert = self._ensure_bertscore(progress)
-        with progress_stage(f"{progress} tính BERTScore F1 trên {len(cands)} mẫu"):
-            _, _, bf1 = bert.score(cands, refs)
-            bertscore_f1 = float(bf1.mean().item())
-        with progress_stage(f"{progress} tính {self.rouge_type} F1 trên {len(cands)} mẫu"):
-            rouge_f1 = sum(
-                self._rouge.score(ref, cand)[self.rouge_type].fmeasure
-                for cand, ref in zip(cands, refs)
-            ) / max(len(cands), 1)
-        fitness = self.w_bertscore * bertscore_f1 + self.w_rouge * rouge_f1
-        rec = {
-            "bertscore_f1": bertscore_f1,
-            "rougeL_f1": rouge_f1,
-            "fitness": fitness,
-        }
+        count = len(refs)
+        if self.zero_empty_predictions:
+            valid = [(c, r) for c, r in zip(cands, refs, strict=True) if c.strip() and r.strip()]
+            cands = [c for c, _ in valid]
+            refs = [r for _, r in valid]
+        else:
+            # Historical medical runs scored empty strings using this placeholder.
+            cands = [c if c and c.strip() else "(trống)" for c in cands]
+            refs = [r if r and r.strip() else "(trống)" for r in refs]
+        bertscore_f1 = 0.0
+        if cands:
+            bert = self._ensure_bertscore(progress)
+            with progress_stage(f"{progress} tính BERTScore F1 trên {len(cands)} mẫu"):
+                _, _, bf1 = bert.score(cands, refs)
+                bertscore_f1 = float(bf1.mean().item()) * (len(cands) / count)
+        with progress_stage(f"{progress} tính {', '.join(self.rouge_types)} F1 trên {len(cands)} mẫu"):
+            totals = dict.fromkeys(self.rouge_types, 0.0)
+            for cand, ref in zip(cands, refs, strict=True):
+                for name, score in self._rouge.score(ref, cand).items():
+                    totals[name] += score.fmeasure
+            rouge = {f"{name}_f1": total / count for name, total in totals.items()}
+        mean_rouge = sum(rouge.values()) / len(rouge)
+        fitness = self.w_bertscore * bertscore_f1 + self.w_rouge * mean_rouge
+        rec = {"bertscore_f1": bertscore_f1, **rouge, "fitness": fitness}
         self.cache[k] = rec
         self._save()
-        print(f"{progress} BERTScore={bertscore_f1:.4f} {self.rouge_type}={rouge_f1:.4f} "
-              f"fitness={fitness:.4f}", flush=True)
+        print(f"{progress} " + " ".join(f"{k}={v:.4f}" for k, v in rec.items()), flush=True)
         return rec
 
     def _save(self) -> None:

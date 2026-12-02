@@ -1,0 +1,17 @@
+seed: 5
+evolution_llm:
+  provider: openai
+  model_id: null  # Provider default, or pass --evolution-model-id.
+  base_url_env: EVOLUTION_LLM_BASE_URL
+  api_key_env: EVOLUTION_LLM_API_KEY
+  load_in_4bit: true
+  bnb_compute_dtype: bfloat16
+  dtype: bfloat16
+  max_new_tokens: 1500
+  temperature: 0.5
+  top_p: 0.95
+de:
+  population_size: 10
+  iterations: 10
+  initial_mode: human
+  donor_random: false

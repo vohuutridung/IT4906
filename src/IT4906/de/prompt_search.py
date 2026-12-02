@@ -51,6 +51,32 @@ def optimizer_identity(cfg: dict) -> dict:
     }
 
 
+def prepare_validation(data: dict, default_limit: int):
+    """Keep text examples in memory. Reload medical images one batch at a time."""
+    from .data import task_samples
+
+    limit = data.get("num_samples", default_limit)
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError("data.num_samples must be positive or null.")
+    split = data.get("split", "val")
+    if split == data.get("test_split", "test"):
+        raise ValueError("Dev and held-out test splits must differ.")
+
+    def read_samples():
+        return task_samples(data, split, limit)
+
+    samples = []
+    for sample in read_samples():
+        sample.close_image()
+        sample.image = None
+        samples.append(sample)
+    if not samples:
+        raise ValueError(f"Empty dev split: {split}")
+    if data.get("input_column"):
+        return samples, lambda: iter(samples)
+    return samples, read_samples
+
+
 def evaluate_prompt(prompt, target, metric, samples, refs, validation_samples, progress):
     """Generate and score one candidate against the unchanged validation sample set."""
     from .data import render_prompt
@@ -58,19 +84,19 @@ def evaluate_prompt(prompt, target, metric, samples, refs, validation_samples, p
 
     predictions = []
     stream = validation_samples()
-    with progress_stage(f"{progress} sinh Findings trên {len(samples)} mẫu (có cache)"):
+    with progress_stage(f"{progress} sinh output trên {len(samples)} mẫu (có cache)"):
         while batch := list(islice(stream, target.parallel_batch_size)):
             try:
                 offset = len(predictions)
                 for expected, actual in zip(samples[offset:offset + len(batch)], batch, strict=True):
-                    if (expected.idx, expected.meta, expected.findings_gt) != (actual.idx, actual.meta, actual.findings_gt):
+                    if expected.identity() != actual.identity():
                         raise ValueError("Dữ liệu validation thay đổi giữa các lượt đọc.")
                 predictions.extend(target.generate_batch([(render_prompt(prompt, s), s) for s in batch]))
             finally:
                 for sample in batch:
-                    sample.image.close()
+                    sample.close_image()
             if len(predictions) % 20 == 0 or len(predictions) == len(samples):
-                print(f"{progress} Findings {len(predictions)}/{len(samples)} mẫu", flush=True)
+                print(f"{progress} Output {len(predictions)}/{len(samples)} mẫu", flush=True)
     if len(predictions) != len(refs):
         raise ValueError("Số dự đoán không khớp số tham chiếu validation.")
     return metric.score(prompt, predictions, refs, progress=progress)

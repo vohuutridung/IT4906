@@ -1,0 +1,32 @@
+data:
+  dataset_id: MilitaryHospital175/VNMedical_bv175
+  dataset_dir: null
+  split: val
+  num_samples: 200
+  test_split: test
+prompt_pool:
+  human: data/med_findings_gen/prompts.txt
+  gpt: data/med_findings_gen/prompts_auto.txt
+target_llm:
+  provider: openai
+  model_id: null
+  api_concurrency: 2
+  extra_body:
+    chat_template_kwargs:
+      enable_thinking: false
+  num_gpus: 1
+  batch_size: 4
+  max_new_tokens: 128
+  dtype: bfloat16
+  do_sample: false
+fitness:
+  bertscore_model: xlm-roberta-large
+  bertscore_lang: null
+  rouge_type: rougeL
+  rouge_use_stemmer: false
+  weight_bertscore: 0.7
+  weight_rouge: 0.3
+  batch_size: 16
+  bertscore_bf16: true
+evaluation:
+  include_bleu: true

@@ -9,11 +9,21 @@ import random
 from pathlib import Path
 from uuid import uuid4
 
+from ..config import add_config_arguments, load_config
 
-def _propose(client, cfg: dict, prompt: str, metrics: dict, iteration: int) -> str:
+
+def _propose(client, cfg: dict, prompt: str, metrics: dict, iteration: int,
+             description: str | None = None) -> str:
     from ..de.prompt_search import extract_prompt
 
-    instruction = f"""You improve prompts for generating concise, accurate Vietnamese chest X-ray findings.
+    if description:
+        scores = ", ".join(f"{name}={value:.6f}" for name, value in metrics.items())
+        instruction = (f"Improve the prompt for {description}. Propose one focused revision based on "
+                       f"its validation scores ({scores}). Keep the task and language appropriate. "
+                       f"Return only the revised instruction between <prompt> and </prompt>.\n"
+                       f"Current prompt (iteration {iteration}):\n{prompt}")
+    else:
+        instruction = f"""You improve prompts for generating concise, accurate Vietnamese chest X-ray findings.
 Revise the current prompt into one improved candidate. Keep the task and language appropriate,
 make instructions clear and clinically grounded, avoid asking for unsupported details, and do not
 include an actual finding or answer. Return only the new prompt between <prompt> and </prompt>.
@@ -35,15 +45,13 @@ metrics. Do not use test data or invent patient-specific findings."""
 
 def optimize(cfg: dict, prompt_file: Path, out_dir: Path) -> dict:
     from ..de.artifacts import write_json
-    from ..de.data import DEFAULT_DATASET_ID, PROMPT_RENDER_VERSION, Sample, iter_split
+    from ..de.data import PROMPT_RENDER_VERSION
     from ..de.fitness import FitnessEvaluator, check_metric_dependencies
-    from ..de.prompt_search import evaluate_prompt, fingerprint, optimizer_client, optimizer_identity
+    from ..de.prompt_search import evaluate_prompt, fingerprint, optimizer_client, optimizer_identity, prepare_validation
     from ..de.run_de import set_seed
     from ..de.target_llm import TargetLLM, resolve_target_config, target_result_config
 
     data = cfg["data"]
-    if data.get("split", "val") != "val":
-        raise ValueError("Hill Climbing chỉ được chọn prompt trên split val.")
     hc_cfg = cfg["hill_climbing"]
     budget = int(hc_cfg.get("max_iterations", 9))
     if isinstance(hc_cfg.get("max_iterations", 9), bool) or budget < 0:
@@ -60,29 +68,17 @@ def optimize(cfg: dict, prompt_file: Path, out_dir: Path) -> dict:
     initial = prompts[int(initial_index) % len(prompts)]
     target_cfg = resolve_target_config(cfg["target_llm"], cfg.get("evolution_llm"))
     client = optimizer_client(hc_cfg) if budget else None
-    num_samples = data.get("num_samples", 50)
-    if num_samples is not None and (
-        isinstance(num_samples, bool) or not isinstance(num_samples, int) or num_samples < 1
-    ):
-        raise ValueError("data.num_samples phải dương hoặc null để dùng toàn bộ val.")
-
-    def validation_samples():
-        return iter_split(data.get("dataset_dir"), "val", num_samples,
-                          dataset_id=data.get("dataset_id", DEFAULT_DATASET_ID))
-
-    samples = []
-    for sample in validation_samples():
-        samples.append(Sample(idx=sample.idx, meta=sample.meta, image=None, findings_gt=sample.findings_gt))
-        sample.image.close()
-    if not samples:
-        raise ValueError("Không có mẫu validation.")
+    split = data.get("split", "val")
+    samples, validation_samples = prepare_validation(data, 50)
     identity = {
         "data": data, "target": target_result_config(target_cfg),
         "render": PROMPT_RENDER_VERSION,
         "fitness": cfg["fitness"], "pool": prompts, "initial": initial, "budget": budget,
         "optimizer": optimizer_identity(hc_cfg),
-        "samples": [(s.idx, s.meta, s.findings_gt) for s in samples],
+        "samples": [s.identity() for s in samples],
     }
+    if cfg.get("description"):
+        identity["description"] = cfg["description"]
     run_fp = fingerprint(identity)
     state_path = out_dir / "hill_climbing_state.json"
     snapshot_path = out_dir / "run_config.json"
@@ -103,7 +99,7 @@ def optimize(cfg: dict, prompt_file: Path, out_dir: Path) -> dict:
             raise ValueError("Output đã có artifact nhưng thiếu checkpoint; chọn --output-dir mới.")
         state = {"run_id": run_id, "run_fp": run_fp, "iteration": 0,
                  "current_prompt": initial, "current_metrics": None,
-                 "history": [], "selection_split": "val", "num_samples": len(samples),
+                 "history": [], "selection_split": split, "num_samples": len(samples),
                  "max_iterations": budget}
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -113,19 +109,19 @@ def optimize(cfg: dict, prompt_file: Path, out_dir: Path) -> dict:
     cache_dir = out_dir / "cache" / fingerprint({"target": target_result_config(target_cfg), "data": data})
     target = TargetLLM(target_cfg, str(cache_dir))
     metric = FitnessEvaluator(cfg["fitness"], str(cache_dir))
-    refs = [s.findings_gt for s in samples]
+    refs = [s.reference for s in samples]
 
     def save_state():
         write_json(state_path, state)
         write_json(out_dir / "candidate_scores.json", {
-            "run_id": run_id, "run_fp": run_fp, "selection_split": "val",
+            "run_id": run_id, "run_fp": run_fp, "selection_split": split,
             "num_samples": len(samples), "max_iterations": budget, "history": state["history"],
         })
         write_json(out_dir / "best_prompt.json", {
             "run_id": run_id, "run_fp": run_fp, "method": "hill_climbing",
             "best_prompt": state["current_prompt"],
             "best_fitness": state["current_metrics"]["fitness"],
-            "selection_split": "val", "num_samples": len(samples),
+            "selection_split": split, "num_samples": len(samples),
             "num_candidates_evaluated": len(state["history"]),
         })
 
@@ -141,7 +137,7 @@ def optimize(cfg: dict, prompt_file: Path, out_dir: Path) -> dict:
         if client is None:
             raise RuntimeError("Hill Climbing cần Evolution API khi max_iterations > 0.")
         step = state["iteration"] + 1
-        proposal = _propose(client, hc_cfg, state["current_prompt"], state["current_metrics"], step)
+        proposal = _propose(client, hc_cfg, state["current_prompt"], state["current_metrics"], step, cfg.get("description"))
         proposed_metrics = evaluate_prompt(
             proposal, target, metric, samples, refs, validation_samples, f"[HC {step}/{budget}]"
         )
@@ -164,27 +160,30 @@ def optimize(cfg: dict, prompt_file: Path, out_dir: Path) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--prompt-file", type=Path, required=True)
-    parser.add_argument("--output-dir", type=Path, required=True)
+    add_config_arguments(parser)
+    parser.add_argument("--prompt-file", type=Path)
+    parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--stage", choices=("validation", "test"), default="validation")
     parser.add_argument("--data-root")
     args = parser.parse_args()
     from dotenv import load_dotenv
     load_dotenv(override=False)
-    import yaml
-    cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+    cfg = load_config(args.config, task=args.task, method="hill_climbing")
+    args.output_dir = args.output_dir or Path("runs") / (args.task or "med_findings_gen") / "hill_climbing"
     if args.data_root:
         cfg["data"]["dataset_dir"] = args.data_root
     if args.stage == "validation":
-        optimize(cfg, args.prompt_file, args.output_dir)
+        pool = args.prompt_file or cfg.get("prompt_pool", {}).get("gpt")
+        if pool is None:
+            parser.error("Supply --prompt-file or a task profile with prompt_pool.gpt.")
+        optimize(cfg, Path(pool), args.output_dir)
     else:
         gc.collect()
         import torch
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         from ..de.evaluate_de import evaluate
-        evaluate(args.output_dir, args.config, args.data_root, None)
+        evaluate(args.output_dir, args.config, args.data_root, None, task=args.task)
 
 
 if __name__ == "__main__":

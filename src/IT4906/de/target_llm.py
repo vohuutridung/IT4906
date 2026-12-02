@@ -1,4 +1,4 @@
-"""Sinh Findings từ ảnh và prompt qua endpoint OpenAI-compatible hoặc model local."""
+"""Generate task outputs from text or image-text inputs using a local model or an API."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from io import BytesIO
 from pathlib import Path
 
 import torch
-from transformers import AutoModelForImageTextToText, AutoProcessor
+from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoProcessor, AutoTokenizer
 
 from .cuda_compat import apply_turing_sdpa_patch
 from .data import SYSTEM_PROMPT, Sample
@@ -30,8 +30,11 @@ def resolve_target_config(cfg: dict, evolution_cfg: dict | None = None) -> dict:
     if provider not in DEFAULT_TARGET_MODELS:
         raise ValueError(f"Provider Target LLM không hợp lệ: {provider}")
     result["provider"] = provider
-    result["model_id"] = cfg.get("model_id") or DEFAULT_TARGET_MODELS[provider]
+    model_ids = result.pop("models", {})
+    result["model_id"] = cfg.get("model_id") or model_ids.get(provider) or DEFAULT_TARGET_MODELS[provider]
     if provider == "openai":
+        if "chat_template_kwargs" in cfg:
+            result["extra_body"] = {**(cfg.get("extra_body") or {}), "chat_template_kwargs": cfg["chat_template_kwargs"]}
         evolution_cfg = evolution_cfg or {}
         for field, default in (
             ("base_url_env", "EVOLUTION_LLM_BASE_URL"),
@@ -49,6 +52,7 @@ def target_result_config(cfg: dict) -> dict:
     """Phần cấu hình ảnh hưởng đến kết quả sinh và cache."""
     if cfg.get("provider") == "openai":
         return {
+            **{k: cfg[k] for k in ("system_prompt", "input_modality") if k in cfg},
             "provider": "openai",
             "model_id": cfg["model_id"],
             "endpoint_fingerprint": cfg["endpoint_fingerprint"],
@@ -74,10 +78,13 @@ class TargetLLM:
         cfg = resolve_target_config(cfg)
         self.provider: str = cfg["provider"]
         self.model_id: str = cfg["model_id"]
+        self.text_only = cfg.get("input_modality") == "text"
+        self.system_prompt = cfg.get("system_prompt", None if self.text_only else SYSTEM_PROMPT)
+        self.chat_template_kwargs = cfg.get("chat_template_kwargs", {})
         self.max_new_tokens: int = int(cfg.get("max_new_tokens", 128))
         self.do_sample: bool = bool(cfg.get("do_sample", False))  # greedy mặc định cho eval
         if self.provider == "openai":
-            self.batch_size = 1  # Mỗi chat completion nhận một cặp prompt và ảnh.
+            self.batch_size = 1  # One input per chat completion.
             self._workers = int(cfg.get("api_concurrency", 2))
             if self._workers < 1:
                 raise ValueError("target_llm.api_concurrency phải lớn hơn 0.")
@@ -93,13 +100,17 @@ class TargetLLM:
                 raise ValueError("--target-gpus 2 cần hai GPU CUDA khả dụng.")
             dtype = cfg.get("dtype", "bfloat16")
             self.dtype = getattr(torch, dtype)
-            generation_cfg = target_result_config({
+            generation_cfg = {
                 "model_id": self.model_id,
                 "dtype": dtype,
                 "do_sample": self.do_sample,
                 "max_new_tokens": self.max_new_tokens,
                 "num_gpus": self._workers,
-            })
+            }
+            for key in ("system_prompt", "chat_template_kwargs", "input_modality"):
+                if key in cfg:
+                    generation_cfg[key] = cfg[key]
+            generation_cfg = target_result_config(generation_cfg)
         self._gen_fp = hashlib.sha1(
             json.dumps(generation_cfg, sort_keys=True).encode("utf-8")
         ).hexdigest()[:10]
@@ -132,33 +143,40 @@ class TargetLLM:
 
     def _load_local(self) -> None:
         apply_turing_sdpa_patch()
+        model_config = AutoConfig.from_pretrained(self.model_id)
+        has_vision = getattr(model_config, "vision_config", None) is not None
+        model_cls = AutoModelForImageTextToText if has_vision else AutoModelForCausalLM
+        processor_cls = AutoProcessor if has_vision and not self.text_only else AutoTokenizer
         self._replicas = []
         for gpu in range(self._workers):
             placement = f"cuda:{gpu}" if self._use_cuda else "auto"
             with progress_stage(f"[target] nạp {self.model_id} trên {placement}"):
-                processor = AutoProcessor.from_pretrained(self.model_id)
-                processor.tokenizer.padding_side = "left"
-                model = AutoModelForImageTextToText.from_pretrained(
+                processor = processor_cls.from_pretrained(self.model_id)
+                tokenizer = getattr(processor, "tokenizer", processor)
+                tokenizer.padding_side = "left"
+                if tokenizer.pad_token_id is None:
+                    tokenizer.pad_token = tokenizer.eos_token
+                model = model_cls.from_pretrained(
                     self.model_id, dtype=self.dtype, device_map={"": gpu} if self._use_cuda else "auto"
                 )
                 model.eval()
                 self._replicas.append((processor, model))
 
     def generate(self, prompt_text: str, sample: Sample) -> str:
-        """Sinh Findings cho 1 sample. Có cache."""
+        """Generate one output, reusing cached predictions."""
         return self.generate_batch([(prompt_text, sample)])[0]
 
     def generate_batch(self, pairs: list[tuple[str, Sample]], *, progress: str | None = None) -> list[str]:
-        """Sinh Findings cho nhiều (prompt, sample); bỏ qua cặp đã cache."""
+        """Generate outputs in input order, reusing cached predictions."""
         todo = [(p, s) for p, s in pairs if _key(self._gen_fp, p, s.idx) not in self.cache]
         cached = len(pairs) - len(todo)
         if progress and not todo:
-            print(f"{progress} Findings dùng cache {cached}/{len(pairs)} mẫu", flush=True)
+            print(f"{progress} Output dùng cache {cached}/{len(pairs)} mẫu", flush=True)
         backend = (
             f"API, {self._workers} request song song" if self.provider == "openai" else f"{self._workers} bản model"
         )
         stage = (
-            progress_stage(f"{progress} sinh Findings cho {len(todo)} mẫu với {backend}, "
+            progress_stage(f"{progress} sinh output cho {len(todo)} mẫu với {backend}, "
                            f"cache {cached}/{len(pairs)}")
             if progress and todo else nullcontext()
         )
@@ -170,7 +188,7 @@ class TargetLLM:
                 )
                 generated += len(chunk)
                 if progress and (batch_no == 1 or batch_no % 10 == 0 or generated == len(todo)):
-                    print(f"{progress} Findings {cached + generated}/{len(pairs)} mẫu", flush=True)
+                    print(f"{progress} Output {cached + generated}/{len(pairs)} mẫu", flush=True)
         # gộp kết quả theo thứ tự yêu cầu
         return [self.cache[_key(self._gen_fp, p, s.idx)] for p, s in pairs]
 
@@ -206,19 +224,28 @@ class TargetLLM:
             return [self._generate_api(prompt, sample) for prompt, sample in pairs]
         return self._generate_local_batch(pairs, replica_index)
 
+    def _messages(self, prompt: str, sample: Sample, *, for_api: bool) -> list[dict]:
+        messages = []
+        if self.system_prompt:
+            system = self.system_prompt if for_api else [{"type": "text", "text": self.system_prompt}]
+            messages.append({"role": "system", "content": system})
+        content = prompt
+        if sample.image is not None:
+            if for_api:
+                with BytesIO() as buffer:
+                    sample.image.convert("RGB").save(buffer, format="PNG")
+                    url = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
+                attachment = {"type": "image_url", "image_url": {"url": url}}
+            else:
+                attachment = {"type": "image", "image": sample.image}
+            content = [{"type": "text", "text": prompt}, attachment]
+        messages.append({"role": "user", "content": content})
+        return messages
+
     def _generate_api(self, prompt_text: str, sample: Sample) -> str:
         from openai import APIError
 
-        with BytesIO() as image:
-            sample.image.convert("RGB").save(image, format="PNG")
-            image_url = "data:image/png;base64," + base64.b64encode(image.getvalue()).decode("ascii")
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": [
-                {"type": "text", "text": prompt_text},
-                {"type": "image_url", "image_url": {"url": image_url}},
-            ]},
-        ]
+        messages = self._messages(prompt_text, sample, for_api=True)
         options = {"top_p": 0.95} if self.do_sample else {}
         if self._extra_body:
             options["extra_body"] = self._extra_body
@@ -235,35 +262,23 @@ class TargetLLM:
         choice = response.choices[0]
         text = (choice.message.content or "").strip()
         if not text and choice.finish_reason == "length":
-            raise RuntimeError(f"{error_context}: hết max_tokens trước khi sinh Findings.")
+            raise RuntimeError(f"{error_context}: hết max_tokens trước khi sinh output.")
         return text
 
     @torch.inference_mode()
     def _generate_local_batch(self, pairs: list[tuple[str, Sample]], replica_index: int) -> list[str]:
         processor, model = self._replicas[replica_index]
-        conversations = []
-        for prompt_text, sample in pairs:
-            conversations.append(
-                [
-                    {
-                        "role": "system",
-                        "content": [{"type": "text", "text": SYSTEM_PROMPT}],
-                    },
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": prompt_text},
-                            {"type": "image", "image": sample.image},
-                        ],
-                    },
-                ]
-            )
+        conversations = [self._messages(prompt, sample, for_api=False) for prompt, sample in pairs]
         prompts_text = processor.apply_chat_template(
-            conversations, add_generation_prompt=True, tokenize=False
+            conversations, add_generation_prompt=True, tokenize=False, **self.chat_template_kwargs
         )
-        images = [[s.image] for _, s in pairs]
-        inputs = processor(text=prompts_text, images=images, padding=True, return_tensors="pt")
+        image_args = {}
+        if pairs[0][1].image is not None:
+            image_args["images"] = [[s.image] for _, s in pairs]
+        inputs = processor(text=prompts_text, padding=True, return_tensors="pt", **image_args)
         gen_kwargs: dict = dict(max_new_tokens=self.max_new_tokens)
+        if not image_args:
+            gen_kwargs["do_sample"] = self.do_sample
         if self.do_sample:
             gen_kwargs.update(do_sample=True, top_k=0, top_p=0.95)
         with torch.cuda.device(replica_index) if self._use_cuda else nullcontext():

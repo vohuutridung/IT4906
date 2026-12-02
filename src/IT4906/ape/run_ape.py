@@ -8,14 +8,20 @@ import json
 from pathlib import Path
 from uuid import uuid4
 
+from ..config import add_config_arguments, load_config
 
-def _paraphrase(client, cfg: dict, prompt: str, generation: int, parent_id: str) -> str:
+
+def _paraphrase(client, cfg: dict, prompt: str, generation: int, parent_id: str,
+                description: str | None = None) -> str:
     from ..de.prompt_search import extract_prompt
 
+    task = description or "generating concise, accurate Vietnamese chest X-ray findings"
+    constraints = ("Do not answer the prompt or include example outputs." if description else
+                   "Do not answer the prompt, add patient-specific findings, or introduce unsupported clinical claims.")
     instruction = f"""You are an Automatic Prompt Engineer. Paraphrase the current prompt into a new
-candidate prompt for generating concise, accurate Vietnamese chest X-ray findings.
+candidate prompt for {task}.
 Preserve its task and useful constraints while expressing the instructions differently.
-Do not answer the prompt, add patient-specific findings, or introduce unsupported clinical claims.
+{constraints}
 Return only the rewritten prompt inside <prompt> and </prompt>.
 
 Generation: {generation}; parent: {parent_id}
@@ -32,15 +38,13 @@ Current prompt:
 
 def optimize(cfg: dict, prompt_file: Path, out_dir: Path) -> dict:
     from ..de.artifacts import write_json
-    from ..de.data import DEFAULT_DATASET_ID, PROMPT_RENDER_VERSION, Sample, iter_split
+    from ..de.data import PROMPT_RENDER_VERSION
     from ..de.fitness import FitnessEvaluator, check_metric_dependencies
-    from ..de.prompt_search import evaluate_prompt, fingerprint, optimizer_client, optimizer_identity
+    from ..de.prompt_search import evaluate_prompt, fingerprint, optimizer_client, optimizer_identity, prepare_validation
     from ..de.run_de import set_seed
     from ..de.target_llm import TargetLLM, resolve_target_config, target_result_config
 
     data = cfg["data"]
-    if data.get("split", "val") != "val":
-        raise ValueError("APE chỉ được chọn prompt trên split val.")
     ape_cfg = cfg["ape"]
     population_size = int(ape_cfg.get("population_size", 10))
     generations = int(ape_cfg.get("generations", 2))
@@ -55,29 +59,17 @@ def optimize(cfg: dict, prompt_file: Path, out_dir: Path) -> dict:
     set_seed(int(cfg.get("seed", 5)))
     target_cfg = resolve_target_config(cfg["target_llm"], cfg.get("evolution_llm"))
     client = optimizer_client(ape_cfg) if generations else None
-    num_samples = data.get("num_samples", 50)
-    if num_samples is not None and (
-        isinstance(num_samples, bool) or not isinstance(num_samples, int) or num_samples < 1
-    ):
-        raise ValueError("data.num_samples phải dương hoặc null để dùng toàn bộ val.")
-
-    def validation_samples():
-        return iter_split(data.get("dataset_dir"), "val", num_samples,
-                          dataset_id=data.get("dataset_id", DEFAULT_DATASET_ID))
-
-    samples = []
-    for sample in validation_samples():
-        samples.append(Sample(idx=sample.idx, meta=sample.meta, image=None, findings_gt=sample.findings_gt))
-        sample.image.close()
-    if not samples:
-        raise ValueError("Không có mẫu validation.")
+    split = data.get("split", "val")
+    samples, validation_samples = prepare_validation(data, 50)
     identity = {
         "data": data, "target": target_result_config(target_cfg), "fitness": cfg["fitness"],
         "render": PROMPT_RENDER_VERSION,
         "prompts": prompts, "population_size": population_size, "generations": generations,
         "optimizer": optimizer_identity(ape_cfg),
-        "samples": [(s.idx, s.meta, s.findings_gt) for s in samples],
+        "samples": [s.identity() for s in samples],
     }
+    if cfg.get("description"):
+        identity["description"] = cfg["description"]
     run_fp = fingerprint(identity)
     state_path = out_dir / "ape_state.json"
     snapshot_path = out_dir / "run_config.json"
@@ -98,7 +90,7 @@ def optimize(cfg: dict, prompt_file: Path, out_dir: Path) -> dict:
             raise ValueError("APE output đã có artifact nhưng thiếu checkpoint; dùng output folder mới.")
         state = {"run_id": run_id, "run_fp": run_fp, "completed_generations": 0,
                  "population": [], "evaluated": [], "pending_offspring": [], "history": [],
-                 "selection_split": "val", "num_samples": len(samples),
+                 "selection_split": split, "num_samples": len(samples),
                  "population_size": population_size, "generations_budget": generations}
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -108,12 +100,12 @@ def optimize(cfg: dict, prompt_file: Path, out_dir: Path) -> dict:
     cache_dir = out_dir / "cache" / fingerprint({"target": target_result_config(target_cfg), "data": data})
     target = TargetLLM(target_cfg, str(cache_dir))
     metric = FitnessEvaluator(cfg["fitness"], str(cache_dir))
-    refs = [s.findings_gt for s in samples]
+    refs = [s.reference for s in samples]
 
     def write_state() -> None:
         write_json(state_path, state)
         write_json(out_dir / "candidate_scores.json", {
-            "run_id": run_id, "run_fp": run_fp, "selection_split": "val",
+            "run_id": run_id, "run_fp": run_fp, "selection_split": split,
             "num_samples": len(samples), "population_size": population_size,
             "generations": generations, "total_candidates_evaluated": len(state["evaluated"]),
             "candidates": state["evaluated"], "generation_history": state["history"],
@@ -123,12 +115,12 @@ def optimize(cfg: dict, prompt_file: Path, out_dir: Path) -> dict:
             write_json(out_dir / "best_prompt.json", {
                 "run_id": run_id, "run_fp": run_fp, "method": "ape_automatic_prompt_engineer",
                 "best_prompt": elite["prompt"], "best_fitness": elite["metrics"]["fitness"],
-                "selection_split": "val", "num_samples": len(samples),
+                "selection_split": split, "num_samples": len(samples),
                 "num_candidates_evaluated": len(state["evaluated"]),
                 "population_size": population_size, "generations": state["completed_generations"],
             })
             write_json(out_dir / "population.json", {
-                "population": state["population"], "selection_split": "val",
+                "population": state["population"], "selection_split": split,
                 "completed_generations": state["completed_generations"],
             })
 
@@ -157,7 +149,7 @@ def optimize(cfg: dict, prompt_file: Path, out_dir: Path) -> dict:
         for j, parent in enumerate(parents, 1):
             if parent["candidate_id"] in done_parent_ids:
                 continue
-            prompt = _paraphrase(client, ape_cfg, parent["prompt"], generation, parent["candidate_id"])
+            prompt = _paraphrase(client, ape_cfg, parent["prompt"], generation, parent["candidate_id"], cfg.get("description"))
             metrics = evaluate_prompt(prompt, target, metric, samples, refs, validation_samples,
                                       f"[APE G{generation} {j}/{population_size}]")
             child = {"candidate_id": f"G{generation}-O{j:02d}", "generation": generation,
@@ -188,27 +180,30 @@ def optimize(cfg: dict, prompt_file: Path, out_dir: Path) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--prompt-file", type=Path, required=True)
-    parser.add_argument("--output-dir", type=Path, required=True)
+    add_config_arguments(parser)
+    parser.add_argument("--prompt-file", type=Path)
+    parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--stage", choices=("validation", "test"), default="validation")
     parser.add_argument("--data-root")
     args = parser.parse_args()
     from dotenv import load_dotenv
     load_dotenv(override=False)
-    import yaml
-    cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+    cfg = load_config(args.config, task=args.task, method="ape")
+    args.output_dir = args.output_dir or Path("runs") / (args.task or "med_findings_gen") / "ape"
     if args.data_root:
         cfg["data"]["dataset_dir"] = args.data_root
     if args.stage == "validation":
-        optimize(cfg, args.prompt_file, args.output_dir)
+        pool = args.prompt_file or cfg.get("prompt_pool", {}).get("gpt")
+        if pool is None:
+            parser.error("Supply --prompt-file or a task profile with prompt_pool.gpt.")
+        optimize(cfg, Path(pool), args.output_dir)
     else:
         gc.collect()
         import torch
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         from ..de.evaluate_de import evaluate
-        evaluate(args.output_dir, args.config, args.data_root, None)
+        evaluate(args.output_dir, args.config, args.data_root, None, task=args.task)
 
 
 if __name__ == "__main__":

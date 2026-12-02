@@ -14,16 +14,17 @@ Modes:
 
 Options for smoke and evolve:
   --target-provider PROVIDER
-                      Target LLM provider: openai (default), local.
+                      Target LLM provider: openai or local (default from the task).
   --target-model-id ID
                       Override the model ID for the Target LLM.
   --target-gpus N     Replicate a local Target LLM on 1 or 2 CUDA GPUs (default: 1).
   --target-batch-size N
                       Local Target LLM inference batch size per GPU.
   --val-num-samples N Use the first N validation samples (config default: 200, smoke cap: 5).
-  --data-root PATH    Use attached Parquet files instead of streaming from Hugging Face.
-  --work-root PATH    Write to PATH/runs/de or PATH/runs/de_smoke (default: /kaggle/working).
-  --config PATH       DE YAML configuration (default: configs/de.yaml).
+  --data-root PATH    Use attached split CSV or Parquet files instead of streaming from Hugging Face.
+  --work-root PATH    Write under PATH/runs/[TASK/]de or de_smoke (default: /kaggle/working).
+  --task NAME         Compose configs/tasks/NAME.yaml with configs/methods/de.yaml.
+  --config PATH       Standalone YAML configuration (default: legacy medical config).
   --init-mode MODE    Population initialization: human (default), gpt, random, top, bottom.
   --evolution-provider PROVIDER
                       Evolution LLM provider: openai, openrouter, local.
@@ -33,12 +34,13 @@ Options for smoke and evolve:
   -h, --help          Show this help.
 
 Options for evaluate:
+  --task NAME         Find and verify the saved run for this task.
   --target-gpus N     Override the local target GPU count saved with the run.
   --target-batch-size N
                       Override the local target inference batch size per GPU for this evaluation.
-  --work-root PATH    Find the run at PATH/runs/de (default: /kaggle/working).
+  --work-root PATH    Find the run at PATH/runs/[TASK/]de (default: /kaggle/working).
   --run-dir PATH      Read best_prompt.json and run_config.json from PATH instead.
-  --data-root PATH    Override the saved Parquet dataset root for test evaluation.
+  --data-root PATH    Override the saved dataset root for test evaluation.
   --config PATH       Fallback config for old results with only best_prompt.json.
   --eval-num-samples N
                       Evaluate the first N test samples. Defaults to the full test split.
@@ -59,7 +61,8 @@ fail() {
 mode=""
 data_root=""
 work_root="/kaggle/working"
-config="configs/de.yaml"
+config=""
+task=""
 run_dir=""
 eval_num_samples=""
 val_num_samples=""
@@ -75,13 +78,14 @@ while [[ $# -gt 0 ]]; do
             usage
             exit 0
             ;;
-        --mode|--data-root|--work-root|--config|--run-dir|--eval-num-samples|--val-num-samples|--target-gpus|--target-batch-size|--local-folder|--hf-folder|--init-mode|--target-provider|--target-model-id|--evolution-provider|--evolution-model-id)
+        --mode|--data-root|--work-root|--task|--config|--run-dir|--eval-num-samples|--val-num-samples|--target-gpus|--target-batch-size|--local-folder|--hf-folder|--init-mode|--target-provider|--target-model-id|--evolution-provider|--evolution-model-id)
             [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || fail "$1 requires a value."
             case "$1" in
                 --mode) mode="$2" ;;
                 --data-root) data_root="$2" ;;
                 --work-root) work_root="$2" ;;
                 --config) config="$2" ;;
+                --task) task="$2" ;;
                 --run-dir) run_dir="$2" ;;
                 --eval-num-samples) eval_num_samples="$2" ;;
                 --val-num-samples) val_num_samples="$2" ;;
@@ -127,14 +131,25 @@ if [[ -n "$target_batch_size" ]]; then
     target_args+=(--target-batch-size "$target_batch_size")
 fi
 
+run_root="${work_root%/}/runs"
+config_args=()
+if [[ -n "$task" ]]; then
+    [[ -z "$config" ]] || fail "--task and --config cannot be used together."
+    [[ "$task" =~ ^[a-zA-Z0-9_-]+$ && -f "configs/tasks/$task.yaml" ]] || fail "Unknown task: $task"
+    run_root="$run_root/$task"
+    config_args=(--task "$task")
+else
+    config="${config:-configs/de.yaml}"
+    config_args=(--config "$config")
+fi
+
 case "$mode" in
     setup)
         exec "$python_bin" -m pip install -r deployment/kaggle/requirements.txt
         ;;
     smoke|evolve)
         [[ -z "$run_dir" && -z "$eval_num_samples" ]] || fail "--run-dir and --eval-num-samples are for evaluate."
-        [[ -f "$config" ]] || fail "Config file not found: $config"
-        args=(--config "$config" --set de.cache_dir "${work_root%/}/runs/de")
+        args=("${config_args[@]}" --set de.cache_dir "$run_root/de")
         if [[ -n "$data_root" ]]; then
             args+=(--set data.dataset_dir "$data_root")
         fi
@@ -148,7 +163,7 @@ case "$mode" in
         ;;
     evaluate)
         [[ -z "${overrides[*]:-}" ]] || fail "evaluate uses the saved config. See --help for evaluation options."
-        args=(--run-dir "${run_dir:-${work_root%/}/runs/de}" --config "$config")
+        args=(--run-dir "${run_dir:-$run_root/de}" "${config_args[@]}")
         if [[ -n "$data_root" ]]; then
             args+=(--data-root "$data_root")
         fi

@@ -1,0 +1,5 @@
+seed: 5
+hill_climbing:
+  model_id: Qwen3.5-9B
+  temperature: 0.5
+  max_iterations: 9

@@ -1,0 +1,43 @@
+description: summarizing English conversations accurately and concisely
+data:
+  dataset_id: knkarthick/samsum
+  dataset_dir: null
+  split: validation
+  num_samples: 200
+  test_split: test
+  input_column: dialogue
+  reference_column: summary
+
+prompt_pool:
+  human: data/samsum/prompts.txt
+  gpt: data/samsum/prompts_auto.txt
+
+target_llm:
+  provider: local
+  models:
+    openai: Qwen3.5-4B
+    local: Qwen/Qwen3.5-4B
+  input_modality: text
+  system_prompt: null
+  chat_template_kwargs:
+    enable_thinking: false
+  api_concurrency: 2
+  batch_size: 4
+  num_gpus: 1
+  dtype: bfloat16
+  max_new_tokens: 128
+  do_sample: false
+
+fitness:
+  rouge_types: [rouge1, rouge2, rougeL]
+  rouge_use_stemmer: true
+  weight_rouge: 0.5       # Equal share for each ROUGE F1.
+  weight_bertscore: 0.5
+  bertscore_model: roberta-large
+  bertscore_lang: en
+  batch_size: 16
+  bertscore_bf16: false
+  zero_empty_predictions: true
+
+evaluation:
+  include_bleu: false

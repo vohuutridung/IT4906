@@ -9,10 +9,10 @@ from itertools import islice
 from pathlib import Path
 
 import torch
-import yaml
 
+from ..config import add_config_arguments, load_config
 from .artifacts import write_json, write_text_atomic
-from .data import DEFAULT_DATASET_ID, iter_split, render_prompt
+from .data import DEFAULT_DATASET_ID, render_prompt, task_samples
 from .fitness import FitnessEvaluator, check_metric_dependencies
 from .progress import progress_stage
 from .run_de import load_env, set_seed
@@ -21,10 +21,11 @@ from .target_llm import TargetLLM, resolve_target_config, target_result_config
 
 def evaluate(
     run_dir: Path,
-    config_path: Path,
+    config_path: Path | None,
     data_root: str | None,
     limit: int | None,
     *,
+    task: str | None = None,
     target_gpus: int | None = None,
     target_batch_size: int | None = None,
 ) -> dict:
@@ -32,9 +33,6 @@ def evaluate(
         raise ValueError("--num-samples phải lớn hơn 0.")
     if target_batch_size is not None and target_batch_size < 1:
         raise ValueError("--target-batch-size phải là số nguyên dương.")
-
-    check_metric_dependencies(include_bleu=True)
-    from sacrebleu.metrics import BLEU
 
     best = json.loads((run_dir / "best_prompt.json").read_text(encoding="utf-8"))
     prompt = best["best_prompt"]
@@ -47,13 +45,19 @@ def evaluate(
         config = snapshot["config"]
     else:
         print(f"[test] Run cũ chưa có snapshot, dùng cấu hình {config_path}")
-        config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        config = load_config(config_path, task=task)
 
-    data = config["data"]
+    if task is not None and config.get("task", "med_findings_gen") != task:
+        raise ValueError(f"Saved run is for a different task than {task!r}.")
+    include_bleu = config.get("evaluation", {}).get("include_bleu", True)
+    check_metric_dependencies(include_bleu=include_bleu)
+    data = dict(config["data"])
+    test_split = data.get("test_split", "test")
     selection_split = data.get("split", "val")
-    if selection_split == "test":
+    if selection_split == test_split:
         raise ValueError("Prompt đã được chọn trên test, không thể báo cáo test độc lập.")
     dataset_dir = data_root or data.get("dataset_dir")
+    data["dataset_dir"] = dataset_dir
     dataset_id = data.get("dataset_id", DEFAULT_DATASET_ID)
     eval_dir = run_dir / ("test_eval" if limit is None else f"test_eval_first_{limit}")
     set_seed(int(config.get("seed", 5)))
@@ -67,23 +71,23 @@ def evaluate(
     if target_gpus is not None:
         target_cfg["num_gpus"] = target_gpus
     # Tách cache test khỏi các mẫu validation và khỏi các cấu hình target khác.
-    cache_key = json.dumps([dataset_id, dataset_dir, target_result_config(target_cfg)], sort_keys=True)
+    cache_key = json.dumps([data, target_result_config(target_cfg)], sort_keys=True)
     cache_path = eval_dir / "cache" / hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:16]
-    print(f"[test] source={dataset_dir or dataset_id} split=test "
+    print(f"[test] source={dataset_dir or dataset_id} split={test_split} "
           f"target={target_cfg['provider']}/{target_cfg['model_id']}", flush=True)
     target = TargetLLM(target_cfg, str(cache_path))
     metric = FitnessEvaluator(config["fitness"], str(cache_path))
-    samples = iter_split(dataset_dir, "test", limit, dataset_id=dataset_id)
+    samples = task_samples(data, test_split, limit)
     rows = []
-    with progress_stage("[test] đọc mẫu và sinh Findings"):
+    with progress_stage("[test] đọc mẫu và sinh output"):
         while batch := list(islice(samples, target.parallel_batch_size)):
             pairs = [(render_prompt(prompt, sample), sample) for sample in batch]
             predictions = target.generate_batch(pairs)
             rows.extend(
-                {"sample_idx": sample.idx, "prediction": prediction, "reference": sample.findings_gt}
+                {"sample_idx": sample.idx, "prediction": prediction, "reference": sample.reference}
                 for sample, prediction in zip(batch, predictions, strict=True)
             )
-            print(f"[test] đã có Findings cho {len(rows)} mẫu", flush=True)
+            print(f"[test] đã có output cho {len(rows)} mẫu", flush=True)
     if not rows:
         raise ValueError("Không tìm thấy mẫu trong split test.")
     del target
@@ -97,14 +101,11 @@ def evaluate(
     cands = [row["prediction"] for row in rows]
     refs = [row["reference"] for row in rows]
     scores = metric.score(prompt, cands, refs, progress="[test fitness]")
-    bleu = BLEU()
-    with progress_stage(f"[test] tính corpus BLEU trên {len(rows)} mẫu"):
-        bleu_score = bleu.corpus_score(cands, [refs]).score
     report = {
         "run_id": best.get("run_id"),
         "dataset_id": dataset_id,
         "dataset_dir": dataset_dir,
-        "split": "test",
+        "split": test_split,
         "num_samples": len(rows),
         "sample_limit": limit,
         "best_prompt": prompt,
@@ -112,9 +113,14 @@ def evaluate(
         "selection_fitness": best.get("best_fitness"),
         "target_llm": target_cfg,
         "fitness_config": config["fitness"],
-        "metrics": {**scores, "bleu": bleu_score},
-        "bleu_signature": str(bleu.get_signature()),
+        "metrics": dict(scores),
     }
+    if include_bleu:
+        from sacrebleu.metrics import BLEU
+        bleu = BLEU()
+        with progress_stage(f"[test] tính corpus BLEU trên {len(rows)} mẫu"):
+            report["metrics"]["bleu"] = bleu.corpus_score(cands, [refs]).score
+        report["bleu_signature"] = str(bleu.get_signature())
     write_json(eval_dir / "metrics.json", report)
     print(f"[test] metrics={report['metrics']} → {eval_dir / 'metrics.json'}")
     return report
@@ -123,7 +129,7 @@ def evaluate(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", type=Path, required=True)
-    parser.add_argument("--config", type=Path, default=Path("configs/de.yaml"))
+    add_config_arguments(parser)
     parser.add_argument("--data-root")
     parser.add_argument("--num-samples", type=int)
     parser.add_argument("--target-gpus", type=int, choices=(1, 2), help="số GPU chạy Target LLM local")
@@ -132,7 +138,7 @@ def main() -> None:
     load_env()
     evaluate(
         args.run_dir, args.config, args.data_root, args.num_samples,
-        target_gpus=args.target_gpus, target_batch_size=args.target_batch_size,
+        task=args.task, target_gpus=args.target_gpus, target_batch_size=args.target_batch_size,
     )
 
 
