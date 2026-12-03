@@ -11,13 +11,14 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 from io import BytesIO
 from pathlib import Path
+from time import monotonic
 
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoProcessor, AutoTokenizer
 
 from .cuda_compat import apply_turing_sdpa_patch, warm_up_cuda_triangular_solve
 from .data import SYSTEM_PROMPT, Sample
-from .progress import progress_stage
+from .progress import dump_thread_stacks_after, progress_stage
 
 
 DEFAULT_TARGET_MODELS = {"openai": "Qwen3.5-9B", "local": "google/medgemma-1.5-4b-it"}
@@ -77,6 +78,7 @@ class TargetLLM:
     def __init__(self, cfg: dict, cache_dir: str):
         cfg = resolve_target_config(cfg)
         self.provider: str = cfg["provider"]
+        self._trace = self.provider == "local" and os.environ.get("IT4906_TARGET_TRACE") == "1"
         self.model_id: str = cfg["model_id"]
         self.text_only = cfg.get("input_modality") == "text"
         self.system_prompt = cfg.get("system_prompt", None if self.text_only else SYSTEM_PROMPT)
@@ -145,7 +147,8 @@ class TargetLLM:
         apply_turing_sdpa_patch()
         model_config = AutoConfig.from_pretrained(self.model_id)
         if self._use_cuda and self._workers > 1 and model_config.model_type in ("qwen3_5", "qwen3_5_moe"):
-            warm_up_cuda_triangular_solve()
+            with progress_stage("[target] khởi tạo CUDA triangular solve"):
+                warm_up_cuda_triangular_solve()
         has_vision = getattr(model_config, "vision_config", None) is not None
         model_cls = AutoModelForImageTextToText if has_vision else AutoModelForCausalLM
         processor_cls = AutoProcessor if has_vision and not self.text_only else AutoTokenizer
@@ -179,18 +182,21 @@ class TargetLLM:
         )
         stage = (
             progress_stage(f"{progress} sinh output cho {len(todo)} mẫu với {backend}, "
-                           f"cache {cached}/{len(pairs)}")
+                           f"cache ban đầu {cached}/{len(pairs)}")
             if progress and todo else nullcontext()
         )
-        with stage:
+        watchdog = dump_thread_stacks_after(60) if self._trace and todo else nullcontext()
+        with stage, watchdog:
             generated = 0
             for batch_no, (chunk, outs) in enumerate(self._generate_missing(todo), start=1):
+                if self._trace:
+                    print(f"[target trace] ghi cache batch {batch_no} ({len(chunk)} mẫu)", flush=True)
                 self._append_cache(
                     [(_key(self._gen_fp, p, s.idx), o) for (p, s), o in zip(chunk, outs, strict=True)]
                 )
                 generated += len(chunk)
-                if progress and (batch_no == 1 or batch_no % 10 == 0 or generated == len(todo)):
-                    print(f"{progress} Output {cached + generated}/{len(pairs)} mẫu", flush=True)
+                if self._trace or (progress and (batch_no == 1 or batch_no % 10 == 0 or generated == len(todo))):
+                    print(f"{progress or '[target trace]'} Output {cached + generated}/{len(pairs)} mẫu", flush=True)
         # gộp kết quả theo thứ tự yêu cầu
         return [self.cache[_key(self._gen_fp, p, s.idx)] for p, s in pairs]
 
@@ -270,6 +276,11 @@ class TargetLLM:
     @torch.inference_mode()
     def _generate_local_batch(self, pairs: list[tuple[str, Sample]], replica_index: int) -> list[str]:
         processor, model = self._replicas[replica_index]
+        start = monotonic()
+        if self._trace:
+            ids = ",".join(str(sample.idx) for _, sample in pairs)
+            label = f"[target trace] {model.device} mẫu=[{ids}]"
+            print(f"{label} · tokenize", flush=True)
         conversations = [self._messages(prompt, sample, for_api=False) for prompt, sample in pairs]
         prompts_text = processor.apply_chat_template(
             conversations, add_generation_prompt=True, tokenize=False, **self.chat_template_kwargs
@@ -284,10 +295,18 @@ class TargetLLM:
         if self.do_sample:
             gen_kwargs.update(do_sample=True, top_k=0, top_p=0.95)
         with torch.cuda.device(replica_index) if self._use_cuda else nullcontext():
+            if self._trace:
+                print(f"{label} · chuyển input {tuple(inputs['input_ids'].shape)} lên {model.device}", flush=True)
             inputs = inputs.to(model.device)
+            if self._trace:
+                print(f"{label} · model.generate bắt đầu", flush=True)
             output = model.generate(**inputs, **gen_kwargs)
+            if self._trace:
+                print(f"{label} · model.generate xong, bắt đầu decode", flush=True)
             trimmed = output[:, inputs["input_ids"].shape[1]:]
             decoded = processor.batch_decode(trimmed, skip_special_tokens=True)
+        if self._trace:
+            print(f"{label} · decode xong ({monotonic() - start:.1f}s)", flush=True)
         return [d.strip() for d in decoded]
 
     def _append_cache(self, records: list[tuple[str, str]]) -> None:

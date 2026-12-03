@@ -1,9 +1,20 @@
 """Live progress for stages that may block without emitting their own logs."""
 
+import faulthandler
 from collections.abc import Iterator
 from contextlib import contextmanager
 from threading import Event, Thread
 from time import monotonic
+
+
+@contextmanager
+def dump_thread_stacks_after(timeout: float) -> Iterator[None]:
+    """Emit Python stacks during a traced operation even if a worker is blocked."""
+    faulthandler.dump_traceback_later(timeout, repeat=True)
+    try:
+        yield
+    finally:
+        faulthandler.cancel_dump_traceback_later()
 
 
 @contextmanager
