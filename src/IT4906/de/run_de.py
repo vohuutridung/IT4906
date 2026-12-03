@@ -8,14 +8,10 @@ from __future__ import annotations
 import argparse
 import random
 
-import numpy as np
-import torch
 import yaml
 
-from ..config import add_config_arguments, load_config
-from .de_loop import DERunner
-from .evolution_llm import DEFAULT_EVOLUTION_MODELS
-from .target_llm import DEFAULT_TARGET_MODELS
+from ..config import DEFAULT_TARGET_MODELS, add_config_arguments, load_config
+from .evolution_llm import DEFAULT_EVOLUTION_MODELS, EvolutionLLM
 
 
 def load_env() -> None:
@@ -36,6 +32,9 @@ def load_env() -> None:
 
 def set_seed(seed: int) -> None:
     """Khớp `utils.set_seed` code gốc: seed toàn cục random + numpy + torch."""
+    import numpy as np
+    import torch
+
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -45,7 +44,9 @@ def set_seed(seed: int) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="EvoPrompt DE")
     add_config_arguments(parser)
-    parser.add_argument("--smoke", action="store_true", help="5 sample × 1 thế hệ")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--smoke", action="store_true", help="5 sample × 1 thế hệ")
+    mode.add_argument("--check-evolution-api", action="store_true", help="gọi thử API Evolution LLM một lần")
     parser.add_argument("--val-num-samples", type=int, metavar="N", help="dùng N mẫu đầu của tập validation")
     parser.add_argument("--target-gpus", type=int, choices=(1, 2), help="số GPU chạy Target LLM local")
     parser.add_argument("--target-batch-size", type=int, metavar="N", help="số mẫu mỗi batch trên mỗi GPU của Target LLM local")
@@ -87,6 +88,25 @@ def main() -> None:
         cfg["evolution_llm"]["provider"] = args.evolution_provider
     if args.evolution_model_id is not None:
         cfg["evolution_llm"]["model_id"] = args.evolution_model_id
+
+    if args.check_evolution_api:
+        from openai import APIStatusError, OpenAIError
+
+        evolution_cfg = cfg["evolution_llm"]
+        if evolution_cfg.get("provider") == "local":
+            parser.error("--check-evolution-api chỉ dùng cho provider openai hoặc openrouter.")
+        try:
+            evolution = EvolutionLLM(evolution_cfg)
+            evolution.check_api()
+        except APIStatusError as err:
+            parser.exit(1, f"[evolution] API lỗi HTTP {err.status_code} ({type(err).__name__})\n")
+        except OpenAIError as err:
+            parser.exit(1, f"[evolution] API lỗi: {type(err).__name__}\n")
+        except (RuntimeError, ValueError) as err:
+            parser.exit(1, f"[evolution] API lỗi: {err}\n")
+        print(f"[evolution] API OK — provider={evolution.provider} model={evolution.model_id}")
+        return
+
     if args.target_provider is not None:
         cfg["target_llm"]["provider"] = args.target_provider
     if args.target_model_id is not None:
@@ -105,6 +125,8 @@ def main() -> None:
         cfg["de"]["iterations"] = 1
         # N phải >= 4: donors cần 3 prompt khác target (code gốc choice 3, replace=False)
         cfg["de"]["population_size"] = 4
+
+    from .de_loop import DERunner
 
     set_seed(int(cfg.get("seed", 5)))
     default_dir = f"runs/{args.task}/de" if args.task else "runs/de"

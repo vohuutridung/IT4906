@@ -16,12 +16,10 @@ from time import monotonic
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoProcessor, AutoTokenizer
 
+from ..config import DEFAULT_TARGET_MODELS
 from .cuda_compat import apply_turing_sdpa_patch, warm_up_cuda_triangular_solve
 from .data import SYSTEM_PROMPT, Sample
 from .progress import dump_thread_stacks_after, progress_stage
-
-
-DEFAULT_TARGET_MODELS = {"openai": "Qwen3.5-9B", "local": "google/medgemma-1.5-4b-it"}
 
 
 def resolve_target_config(cfg: dict, evolution_cfg: dict | None = None) -> dict:

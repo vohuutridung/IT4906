@@ -7,12 +7,22 @@ Usage: bash deployment/kaggle/run.sh --mode MODE [options]
 
 Modes:
   setup    Install DE dependencies in the current Python environment.
+  check-evolution-api  Send one test request to the Evolution LLM API.
   smoke    Check the DE pipeline with up to 5 validation samples and 1 generation.
   evolve   Run DE, resuming a matching checkpoint if found.
   evaluate Evaluate the saved best prompt on the held-out test split.
   push-results Upload a results folder to the IT4906-TTTH dataset on Hugging Face.
 
-Options for smoke and evolve:
+Options for check-evolution-api, smoke, and evolve:
+  --task NAME         Compose configs/tasks/NAME.yaml with configs/methods/de.yaml.
+  --config PATH       Standalone YAML configuration (default: legacy medical config).
+  --evolution-provider PROVIDER
+                      Evolution LLM provider: openai, openrouter, local (API check: openai or openrouter).
+  --evolution-model-id ID
+                      Override the model ID for the Evolution LLM.
+  --set KEY VALUE     Override a YAML setting. May be repeated.
+
+Additional options for smoke and evolve:
   --target-provider PROVIDER
                       Target LLM provider: openai or local (default from the task).
   --target-model-id ID
@@ -23,14 +33,7 @@ Options for smoke and evolve:
   --val-num-samples N Use the first N validation samples (config default: 200, smoke cap: 5).
   --data-root PATH    Use attached split CSV or Parquet files instead of streaming from Hugging Face.
   --work-root PATH    Write under PATH/runs/[TASK/]de or de_smoke (default: /kaggle/working).
-  --task NAME         Compose configs/tasks/NAME.yaml with configs/methods/de.yaml.
-  --config PATH       Standalone YAML configuration (default: legacy medical config).
   --init-mode MODE    Population initialization: human (default), gpt, random, top, bottom.
-  --evolution-provider PROVIDER
-                      Evolution LLM provider: openai, openrouter, local.
-  --evolution-model-id ID
-                      Override the model ID for the Evolution LLM.
-  --set KEY VALUE     Override a YAML setting. May be repeated.
   -h, --help          Show this help.
 
 Options for evaluate:
@@ -147,6 +150,10 @@ case "$mode" in
     setup)
         exec "$python_bin" -m pip install -r deployment/kaggle/requirements.txt
         ;;
+    check-evolution-api)
+        [[ -z "$run_dir" && -z "$eval_num_samples" ]] || fail "--run-dir and --eval-num-samples are for evaluate."
+        exec "$python_bin" -u -m IT4906.de.run_de --check-evolution-api "${config_args[@]}" ${overrides[@]+"${overrides[@]}"}
+        ;;
     smoke|evolve)
         [[ -z "$run_dir" && -z "$eval_num_samples" ]] || fail "--run-dir and --eval-num-samples are for evaluate."
         args=("${config_args[@]}" --set de.cache_dir "$run_root/de")
@@ -176,5 +183,5 @@ case "$mode" in
         [[ -n "$local_folder" && -n "$hf_folder" ]] || fail "push-results requires --local-folder and --hf-folder."
         exec "$python_bin" -u -m IT4906.de.push_results --local-folder "$local_folder" --hf-folder "$hf_folder"
         ;;
-    *) fail "Use --mode setup, smoke, evolve, evaluate, or push-results. See --help." ;;
+    *) fail "Use --mode setup, check-evolution-api, smoke, evolve, evaluate, or push-results. See --help." ;;
 esac

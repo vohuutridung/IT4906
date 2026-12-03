@@ -51,6 +51,7 @@ Fitness bằng `0.5 × (ROUGE-1 F1 + ROUGE-2 F1 + ROUGE-L F1) / 3 + 0.5 × BERTS
 Chạy từ thư mục gốc trên Kaggle sau bước setup, với Evolution API đã cấu hình.
 
 ```bash
+bash deployment/kaggle/run.sh --mode check-evolution-api --task samsum --evolution-model-id Qwen3.5-9B
 bash deployment/kaggle/run.sh --mode smoke --task samsum --evolution-model-id Qwen3.5-9B
 bash deployment/kaggle/run.sh --mode evolve --task samsum --evolution-model-id Qwen3.5-9B
 bash deployment/kaggle/run.sh --mode evaluate --task samsum
@@ -70,7 +71,7 @@ Với HC và APE, chạy lại cùng lệnh với `--stage test` để chấm pr
 
 ## Chạy DE trên Kaggle
 
-Notebook DE gọi `bash deployment/kaggle/run.sh --mode MODE`, với `MODE` là `setup`, `smoke`, `evolve` hoặc `evaluate`. Các cell mẫu nằm trong mục [Chạy trên Kaggle](src/IT4906/de/HANDOVER.md#chạy-trên-kaggle). Hướng dẫn cho các baseline RS/HC/APE nằm trong README tương ứng ở `src/IT4906/`.
+Notebook DE gọi `bash deployment/kaggle/run.sh --mode MODE`. Sau khi nạp secrets, chạy `check-evolution-api` với cùng task, provider và model như `evolve` để kiểm tra bằng một request trước khi chấm prompt pool. Có thể nối hai lệnh bằng `&&` để chỉ chạy `evolve` khi API phản hồi thành công. Các cell mẫu nằm trong mục [Chạy trên Kaggle](src/IT4906/de/HANDOVER.md#chạy-trên-kaggle). Hướng dẫn cho các baseline RS/HC/APE nằm trong README tương ứng ở `src/IT4906/`.
 
 ## Prompt
 

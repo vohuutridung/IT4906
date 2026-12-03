@@ -24,11 +24,6 @@ from __future__ import annotations
 import os
 import time
 
-import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
-
-from .cuda_compat import apply_turing_sdpa_patch
-
 DEFAULT_EVOLUTION_MODELS = {
     "openai": "google/medgemma-27b-text-it",
     "openrouter": "openai/gpt-oss-20b",
@@ -134,6 +129,11 @@ class EvolutionLLM:
         print(f"[evolution] provider=openrouter — model={self.model_id}")
 
     def _load(self, cfg: dict) -> None:
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+
+        from .cuda_compat import apply_turing_sdpa_patch
+
         apply_turing_sdpa_patch()
         kwargs: dict = {"device_map": "auto"}
         if torch.cuda.device_count() >= 2:
@@ -164,6 +164,13 @@ class EvolutionLLM:
         """Sinh và bóc tách prompt con từ phản hồi của provider."""
         return parse_final_prompt(self.generate_response(target_prompt, donor1, donor2, best_prompt))
 
+    def check_api(self) -> None:
+        """Kiểm tra endpoint bằng một Chat Completion với cấu hình sinh của lần chạy."""
+        client = self.client.with_options(timeout=60.0, max_retries=0)
+        response = self._request_chat(client, "Reply with only the word OK.")
+        if not response.strip():
+            raise RuntimeError("API trả về nội dung rỗng trong message.content.")
+
     def generate_response(
         self, target_prompt: str, donor1: str, donor2: str, best_prompt: str
     ) -> str:
@@ -171,28 +178,31 @@ class EvolutionLLM:
         user_text = INSTRUCTION_TEMPLATE.format(
             prompt0=target_prompt, prompt1=donor1, prompt2=donor2, prompt3=best_prompt
         )
-        if self.provider == "openai":
-            response = self._request_chat(user_text)
-        elif self.provider == "openrouter":
-            response = self._request_chat(user_text, extra_body={"reasoning": {"enabled": True}})
-        else:
-            response = self._generate_local(user_text)
-        return response
+        if self.provider == "local":
+            return self._generate_local(user_text)
+        return self._request_chat_with_retries(user_text)
 
-    def _request_chat(self, user_text: str, **options) -> str:
+    def _request_chat(self, client, user_text: str) -> str:
         """Gọi Chat Completions và trả nội dung phản hồi."""
+        options = {"extra_body": {"reasoning": {"enabled": True}}} if self.provider == "openrouter" else {}
+        response = client.chat.completions.create(
+            model=self.model_id,
+            messages=[{"role": "user", "content": user_text}],
+            temperature=self.temperature,
+            top_p=self.top_p,
+            max_tokens=self.max_new_tokens,
+            **options,
+        )
+        choices = getattr(response, "choices", None)
+        if not choices:
+            raise RuntimeError("API trả về phản hồi không có choices.")
+        return choices[0].message.content or ""
+
+    def _request_chat_with_retries(self, user_text: str) -> str:
         last_err: Exception | None = None
         for attempt in range(1, 4):  # DE chạy dài, endpoint có thể giật → thử lại 3 lần
             try:
-                resp = self.client.chat.completions.create(
-                    model=self.model_id,
-                    messages=[{"role": "user", "content": user_text}],
-                    temperature=self.temperature,
-                    top_p=self.top_p,
-                    max_tokens=self.max_new_tokens,
-                    **options,
-                )
-                return resp.choices[0].message.content or ""
+                return self._request_chat(self.client, user_text)
             except Exception as err:  # noqa: BLE001 — log rồi thử lại, hết lượt mới raise
                 last_err = err
                 print(f"[evolution] gọi API lỗi (lần {attempt}/3): {err}")
@@ -201,28 +211,27 @@ class EvolutionLLM:
             f"Evolution LLM qua API thất bại sau 3 lần thử (model={self.model_id})"
         ) from last_err
 
-    @torch.inference_mode()
     def _generate_local(self, user_text: str) -> str:
         """Sinh bằng model local (transformers) — path cũ khi không có endpoint."""
-        # GPU 1 gần đầy (27B ~12GiB + BERTScore): mảnh vỡ allocator 100-200MiB đủ
-        # gây OOM lúc prefill (đã gặp thật) → dọn trước mỗi lần sinh
-        torch.cuda.empty_cache()
-        messages = [{"role": "user", "content": user_text}]
-        inputs = self.tokenizer.apply_chat_template(
-            messages,
-            add_generation_prompt=True,
-            tokenize=True,
-            return_dict=True,
-            return_tensors="pt",
-        ).to(self.model.device)
-        output = self.model.generate(
-            **inputs,
-            max_new_tokens=self.max_new_tokens,
-            do_sample=True,
-            temperature=self.temperature,
-            top_p=self.top_p,
-        )
-        trimmed = output[:, inputs["input_ids"].shape[1]:]
-        # transformers 5.x: decode với tensor 2D trả về LIST chuỗi → lấy phần tử đầu
-        response = self.tokenizer.batch_decode(trimmed, skip_special_tokens=True)[0]
-        return response
+        import torch
+
+        with torch.inference_mode():
+            # Dọn mảnh vỡ allocator trước mỗi lần sinh để tránh OOM lúc prefill.
+            torch.cuda.empty_cache()
+            messages = [{"role": "user", "content": user_text}]
+            inputs = self.tokenizer.apply_chat_template(
+                messages,
+                add_generation_prompt=True,
+                tokenize=True,
+                return_dict=True,
+                return_tensors="pt",
+            ).to(self.model.device)
+            output = self.model.generate(
+                **inputs,
+                max_new_tokens=self.max_new_tokens,
+                do_sample=True,
+                temperature=self.temperature,
+                top_p=self.top_p,
+            )
+            trimmed = output[:, inputs["input_ids"].shape[1]:]
+            return self.tokenizer.batch_decode(trimmed, skip_special_tokens=True)[0]

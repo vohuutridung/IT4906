@@ -107,9 +107,17 @@ Hai biến `EVOLUTION_LLM_*` cũng cấp URL và key cho Target LLM mặc địn
 os.environ["OPENROUTER_API_KEY"] = secrets.get_secret("OPENROUTER_API_KEY")
 ```
 
-**Cell 3. Chạy thử**
+**Cell 3. Kiểm tra Evolution API**
 
 Ví dụ dưới đây dùng `Qwen3.5-9B` làm Evolution LLM. ID phải khớp với tên model trên endpoint.
+
+```python
+!bash deployment/kaggle/run.sh --mode check-evolution-api --evolution-model-id "Qwen3.5-9B"
+```
+
+Dùng cùng `--task` hoặc `--config`, `--evolution-provider`, `--evolution-model-id` và các override Evolution LLM như khi chạy `evolve`. Lệnh gửi một Chat Completion với tham số sinh đã cấu hình, không nạp dataset hay Target LLM. Chạy tiếp khi thấy `[evolution] API OK`. Với OpenRouter, thêm `--evolution-provider openrouter` và dùng ID model trên OpenRouter. Bỏ qua cell này nếu Evolution LLM chạy local.
+
+**Cell tùy chọn. Chạy thử pipeline**
 
 ```python
 !bash deployment/kaggle/run.sh \

@@ -5,6 +5,7 @@ from pathlib import Path
 import yaml
 
 CONFIG_DIR = Path(__file__).resolve().parents[2] / "configs"
+DEFAULT_TARGET_MODELS = {"openai": "Qwen3.5-9B", "local": "google/medgemma-1.5-4b-it"}
 
 
 def load_config(path: str | Path | None = None, *, task: str | None = None, method: str = "de") -> dict:
