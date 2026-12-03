@@ -27,6 +27,15 @@ _orig_sdpa = F.scaled_dot_product_attention
 _applied = False
 
 
+def warm_up_cuda_triangular_solve() -> None:
+    """Initialize the process-wide CUDA linalg dispatch before starting GPU workers."""
+    # Qwen3.5's PyTorch prefill fallback calls this solver. Two replicas can
+    # otherwise race on the first call to PyTorch's lazy CUDA linalg wrapper.
+    system = torch.ones((1, 1), dtype=torch.float32, device="cuda:0")
+    torch.linalg.solve_triangular(system, system, upper=False, unitriangular=True)
+    torch.cuda.synchronize(system.device)
+
+
 def _turing_sdpa(query, key, value, *args, **kwargs):
     if query.dtype == torch.bfloat16 and query.is_cuda:
         major, _ = torch.cuda.get_device_capability(query.device)

@@ -15,7 +15,7 @@ from pathlib import Path
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoProcessor, AutoTokenizer
 
-from .cuda_compat import apply_turing_sdpa_patch
+from .cuda_compat import apply_turing_sdpa_patch, warm_up_cuda_triangular_solve
 from .data import SYSTEM_PROMPT, Sample
 from .progress import progress_stage
 
@@ -144,6 +144,8 @@ class TargetLLM:
     def _load_local(self) -> None:
         apply_turing_sdpa_patch()
         model_config = AutoConfig.from_pretrained(self.model_id)
+        if self._use_cuda and self._workers > 1 and model_config.model_type in ("qwen3_5", "qwen3_5_moe"):
+            warm_up_cuda_triangular_solve()
         has_vision = getattr(model_config, "vision_config", None) is not None
         model_cls = AutoModelForImageTextToText if has_vision else AutoModelForCausalLM
         processor_cls = AutoProcessor if has_vision and not self.text_only else AutoTokenizer
