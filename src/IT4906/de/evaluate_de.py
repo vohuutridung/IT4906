@@ -12,8 +12,8 @@ import torch
 
 from ..config import add_config_arguments, load_config
 from .artifacts import write_json, write_text_atomic
-from .data import DEFAULT_DATASET_ID, render_prompt, task_samples
-from .fitness import FitnessEvaluator, check_metric_dependencies
+from .data import DEFAULT_DATASET_ID, held_out_window, render_prompt, task_samples
+from .fitness import check_metric_dependencies, make_fitness_evaluator
 from .progress import progress_stage
 from .run_de import load_env, set_seed
 from .target_llm import TargetLLM, resolve_target_config, target_result_config
@@ -50,12 +50,13 @@ def evaluate(
     if task is not None and config.get("task", "med_findings_gen") != task:
         raise ValueError(f"Saved run is for a different task than {task!r}.")
     include_bleu = config.get("evaluation", {}).get("include_bleu", True)
-    check_metric_dependencies(include_bleu=include_bleu)
+    check_metric_dependencies(config["fitness"], include_bleu=include_bleu)
     data = dict(config["data"])
-    test_split = data.get("test_split", "test")
+    test_split, test_offset, test_cap = held_out_window(data, data.get("num_samples", 200))
+    sample_limit = limit
+    if test_cap is not None:
+        sample_limit = test_cap if limit is None else min(limit, test_cap)
     selection_split = data.get("split", "val")
-    if selection_split == test_split:
-        raise ValueError("Prompt đã được chọn trên test, không thể báo cáo test độc lập.")
     dataset_dir = data_root or data.get("dataset_dir")
     data["dataset_dir"] = dataset_dir
     dataset_id = data.get("dataset_id", DEFAULT_DATASET_ID)
@@ -73,21 +74,26 @@ def evaluate(
     # Tách cache test khỏi các mẫu validation và khỏi các cấu hình target khác.
     cache_key = json.dumps([data, target_result_config(target_cfg)], sort_keys=True)
     cache_path = eval_dir / "cache" / hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:16]
-    print(f"[test] source={dataset_dir or dataset_id} split={test_split} "
+    print(f"[test] source={dataset_dir or dataset_id} split={test_split} offset={test_offset} limit={sample_limit} "
           f"target={target_cfg['provider']}/{target_cfg['model_id']}", flush=True)
     target = TargetLLM(target_cfg, str(cache_path))
-    metric = FitnessEvaluator(config["fitness"], str(cache_path))
-    samples = task_samples(data, test_split, limit)
+    metric = make_fitness_evaluator(config["fitness"], str(cache_path), data=data, test=True)
+    samples = task_samples(data, test_split, sample_limit, offset=test_offset)
     rows = []
     with progress_stage("[test] đọc mẫu và sinh output"):
         while batch := list(islice(samples, target.parallel_batch_size)):
-            pairs = [(render_prompt(prompt, sample), sample) for sample in batch]
-            predictions = target.generate_batch(pairs)
-            rows.extend(
-                {"sample_idx": sample.idx, "prediction": prediction, "reference": sample.reference}
-                for sample, prediction in zip(batch, predictions, strict=True)
-            )
-            print(f"[test] đã có output cho {len(rows)} mẫu", flush=True)
+            try:
+                pairs = [(render_prompt(prompt, sample), sample) for sample in batch]
+                predictions = target.generate_batch(pairs)
+                rows.extend(
+                    {"sample_idx": sample.idx, "prediction": prediction, "reference": sample.reference}
+                    for sample, prediction in zip(batch, predictions, strict=True)
+                )
+            finally:
+                for sample in batch:
+                    sample.close_image()
+            if len(rows) == len(batch) or len(rows) % (target.parallel_batch_size * 10) == 0:
+                print(f"[test] đã có output cho {len(rows)} mẫu", flush=True)
     if not rows:
         raise ValueError("Không tìm thấy mẫu trong split test.")
     del target
@@ -107,7 +113,8 @@ def evaluate(
         "dataset_dir": dataset_dir,
         "split": test_split,
         "num_samples": len(rows),
-        "sample_limit": limit,
+        "sample_limit": sample_limit,
+        "test_offset": test_offset,
         "best_prompt": prompt,
         "selection_split": selection_split,
         "selection_fitness": best.get("best_fitness"),

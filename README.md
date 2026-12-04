@@ -2,7 +2,7 @@
 
 HF repo: [vohuutridung/IT4906-TTTH](https://huggingface.co/datasets/vohuutridung/IT4906-TTTH)
 
-Repo hỗ trợ tối ưu prompt cho hai bài toán: sinh Findings X-quang tiếng Việt trên VNMedical_bv175 và tóm tắt hội thoại tiếng Anh trên SAMSum.
+Repo hỗ trợ tối ưu prompt trên VNMedical_bv175, SAMSum, SST-2, AG News và Flickr30k.
 
 ## Kaggle notebooks
 
@@ -40,7 +40,23 @@ Mở `data/med_findings_gen/EDA/01_vnmedical_data_analysis.ipynb` trong Jupyter 
 
 ## Chọn task thực nghiệm
 
-Chọn task bằng `--task samsum` hoặc `--task med_findings_gen`. Runner ghép profile trong `configs/tasks/` (dataset, split, target, prompt pool, metric) với YAML tương ứng trong `configs/methods/` (DE, RS, HC, APE). `--config` tiếp tục nhận file YAML đầy đủ của các run cũ. Lệnh DE cũ dùng `configs/de.yaml` và thư mục `runs/de`.
+Dùng `--task` để chọn một profile trong `configs/tasks/`. Runner ghép profile dataset với YAML của phương pháp DE, RS, HC hoặc APE trong `configs/methods/`. `--config` tiếp tục nhận file YAML đầy đủ của các run cũ. Lệnh DE cũ dùng `configs/de.yaml` và thư mục `runs/de`.
+
+| `--task` | Bài toán | Dev | Test | Target local | Fitness | Metric báo cáo trên test |
+|---|---|---|---|---|---|---|
+| `sst2` | Sentiment classification | 50 dòng đầu của `train` | Toàn bộ `validation` có nhãn | Qwen2.5-3B-Instruct | Accuracy | Accuracy, Macro-F1 |
+| `agnews` | Topic classification | 50 dòng đầu của `train` | Toàn bộ `test` | Qwen2.5-3B-Instruct | Accuracy | Accuracy, Macro-F1 |
+| `flickr30k` | Image captioning | 50 ảnh đầu của `test` | 10.000 ảnh kế tiếp trong `test` | Qwen3.5-4B | CIDEr | BLEU-4, METEOR, ROUGE-L, CIDEr |
+
+Phân loại chấm dự đoán sau khi chuẩn hóa nhãn và tính Macro-F1 trên toàn bộ các lớp. Output rỗng hoặc không xác định được một nhãn hợp lệ tính là sai. Flickr30k chấm mỗi ảnh với cả năm caption tham chiếu bằng bộ metric COCO. Các metric lưu theo thang gốc của thư viện. Chạy `--mode setup` để cài dependency và kiểm tra `java -version` trước khi chạy Flickr30k.
+
+```bash
+bash deployment/kaggle/run.sh --mode smoke --task flickr30k --evolution-model-id Qwen3.5-9B
+bash deployment/kaggle/run.sh --mode evolve --task flickr30k --evolution-model-id Qwen3.5-9B
+bash deployment/kaggle/run.sh --mode evaluate --task flickr30k
+```
+
+Đổi `flickr30k` thành `sst2` hoặc `agnews` để chạy phân loại. Dùng `--eval-num-samples N` để rút ngắn lượt test. `metrics.json` và `predictions.jsonl` nằm trong `test_eval/` hoặc `test_eval_first_N/` của thư mục run.
 
 ### SAMSum
 

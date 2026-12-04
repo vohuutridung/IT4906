@@ -7,9 +7,11 @@ huggingface-hub
 numpy
 openai
 pillow
+pycocoevalcap==1.2
 python-dotenv
 pyyaml
 rouge-score
 sacrebleu
 sentencepiece
+torchvision
 transformers>=5,<6

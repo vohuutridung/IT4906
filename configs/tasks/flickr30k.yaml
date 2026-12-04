@@ -1,0 +1,36 @@
+description: captioning an image with one concise English sentence grounded in its visible content
+data:
+  dataset_id: lmms-lab-encoder/flickr30k
+  dataset_dir: null
+  split: test
+  num_samples: 50
+  test_split: test
+  test_offset: 50
+  test_num_samples: 10000
+  image_column: image
+  reference_column: caption
+
+prompt_pool:
+  human: data/flickr30k/prompts.txt
+  gpt: data/flickr30k/prompts_auto.txt
+
+target_llm:
+  provider: local
+  models:
+    openai: Qwen3.5-4B
+    local: Qwen/Qwen3.5-4B
+  input_modality: image
+  system_prompt: null
+  chat_template_kwargs:
+    enable_thinking: false
+  batch_size: 4
+  num_gpus: 1
+  dtype: bfloat16
+  max_new_tokens: 128
+  do_sample: false
+
+fitness:
+  kind: captioning
+
+evaluation:
+  include_bleu: false

@@ -39,7 +39,7 @@ Current prompt:
 def optimize(cfg: dict, prompt_file: Path, out_dir: Path) -> dict:
     from ..de.artifacts import write_json
     from ..de.data import PROMPT_RENDER_VERSION
-    from ..de.fitness import FitnessEvaluator, check_metric_dependencies
+    from ..de.fitness import check_metric_dependencies, make_fitness_evaluator
     from ..de.prompt_search import evaluate_prompt, fingerprint, optimizer_client, optimizer_identity, prepare_validation
     from ..de.run_de import set_seed
     from ..de.target_llm import TargetLLM, resolve_target_config, target_result_config
@@ -55,7 +55,7 @@ def optimize(cfg: dict, prompt_file: Path, out_dir: Path) -> dict:
     prompts = list(dict.fromkeys(x.strip() for x in prompt_file.read_text(encoding="utf-8").splitlines() if x.strip()))
     if len(prompts) != population_size:
         raise ValueError(f"APE cần đúng {population_size} prompt phân biệt; nhận được {len(prompts)}.")
-    check_metric_dependencies()
+    check_metric_dependencies(cfg["fitness"])
     set_seed(int(cfg.get("seed", 5)))
     target_cfg = resolve_target_config(cfg["target_llm"], cfg.get("evolution_llm"))
     client = optimizer_client(ape_cfg) if generations else None
@@ -99,7 +99,7 @@ def optimize(cfg: dict, prompt_file: Path, out_dir: Path) -> dict:
     write_json(state_path, state)
     cache_dir = out_dir / "cache" / fingerprint({"target": target_result_config(target_cfg), "data": data})
     target = TargetLLM(target_cfg, str(cache_dir))
-    metric = FitnessEvaluator(cfg["fitness"], str(cache_dir))
+    metric = make_fitness_evaluator(cfg["fitness"], str(cache_dir), data=data)
     refs = [s.reference for s in samples]
 
     def write_state() -> None:

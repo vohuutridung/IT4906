@@ -1,0 +1,37 @@
+description: classifying English news into World, Sports, Business, or Sci/Tech and returning one label
+data:
+  dataset_id: wangrongsheng/ag_news
+  dataset_dir: null
+  split: train
+  num_samples: 50
+  test_split: test
+  input_column: text
+  reference_column: label
+  label_names: [World, Sports, Business, Sci/Tech]
+
+prompt_pool:
+  human: data/agnews/prompts.txt
+  gpt: data/agnews/prompts_auto.txt
+
+target_llm:
+  provider: local
+  models:
+    openai: Qwen2.5-3B-Instruct
+    local: Qwen/Qwen2.5-3B-Instruct
+  input_modality: text
+  batch_size: 4
+  num_gpus: 1
+  dtype: bfloat16
+  max_new_tokens: 32
+  do_sample: false
+
+fitness:
+  kind: classification
+  label_aliases:
+    Tech: Sci/Tech
+    Technology: Sci/Tech
+    Science/Technology: Sci/Tech
+    Science and Technology: Sci/Tech
+
+evaluation:
+  include_bleu: false

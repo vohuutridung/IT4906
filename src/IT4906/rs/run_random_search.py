@@ -14,7 +14,7 @@ from ..config import add_config_arguments, load_config
 def select_prompt(cfg: dict, prompt_file: Path, out_dir: Path) -> dict:
     from ..de.artifacts import write_json
     from ..de.data import PROMPT_RENDER_VERSION
-    from ..de.fitness import FitnessEvaluator, check_metric_dependencies
+    from ..de.fitness import check_metric_dependencies, make_fitness_evaluator
     from ..de.prompt_search import evaluate_prompt, fingerprint, prepare_validation
     from ..de.target_llm import TargetLLM, resolve_target_config, target_result_config
 
@@ -25,7 +25,7 @@ def select_prompt(cfg: dict, prompt_file: Path, out_dir: Path) -> dict:
     ))
     if not prompts:
         raise ValueError(f'Pool prompt rỗng: {prompt_file}')
-    check_metric_dependencies()
+    check_metric_dependencies(cfg['fitness'])
     data = cfg['data']
     target_cfg = resolve_target_config(cfg["target_llm"], cfg.get("evolution_llm"))
     split = data.get("split", "val")
@@ -53,7 +53,7 @@ def select_prompt(cfg: dict, prompt_file: Path, out_dir: Path) -> dict:
         'config': {**cfg, 'target_llm': target_cfg},
     })
     target = TargetLLM(target_cfg, str(cache_dir))
-    metric = FitnessEvaluator(cfg['fitness'], str(cache_dir))
+    metric = make_fitness_evaluator(cfg['fitness'], str(cache_dir), data=data)
     refs = [s.reference for s in samples]
     scores = []
     for index, prompt in enumerate(prompts, 1):

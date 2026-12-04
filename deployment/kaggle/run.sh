@@ -30,7 +30,7 @@ Additional options for smoke and evolve:
   --target-gpus N     Replicate a local Target LLM on 1 or 2 CUDA GPUs (default: 1).
   --target-batch-size N
                       Local Target LLM inference batch size per GPU.
-  --val-num-samples N Use the first N validation samples (config default: 200, smoke cap: 5).
+  --val-num-samples N Use the first N dev samples (default from the task, smoke cap: 5).
   --data-root PATH    Use attached split CSV or Parquet files instead of streaming from Hugging Face.
   --work-root PATH    Write under PATH/runs/[TASK/]de or de_smoke (default: /kaggle/working).
   --init-mode MODE    Population initialization: human (default), gpt, random, top, bottom.
@@ -46,7 +46,7 @@ Options for evaluate:
   --data-root PATH    Override the saved dataset root for test evaluation.
   --config PATH       Fallback config for old results with only best_prompt.json.
   --eval-num-samples N
-                      Evaluate the first N test samples. Defaults to the full test split.
+                      Limit evaluation to N held-out samples within the task's test window.
 
 Options for push-results (requires HF_TOKEN with write access):
   --local-folder PATH Local directory to upload.

@@ -78,7 +78,8 @@ class TargetLLM:
         self.provider: str = cfg["provider"]
         self._trace = self.provider == "local" and os.environ.get("IT4906_TARGET_TRACE") == "1"
         self.model_id: str = cfg["model_id"]
-        self.text_only = cfg.get("input_modality") == "text"
+        self.input_modality = cfg.get("input_modality")
+        self.text_only = self.input_modality == "text"
         self.system_prompt = cfg.get("system_prompt", None if self.text_only else SYSTEM_PROMPT)
         self.chat_template_kwargs = cfg.get("chat_template_kwargs", {})
         self.max_new_tokens: int = int(cfg.get("max_new_tokens", 128))
@@ -288,7 +289,7 @@ class TargetLLM:
             image_args["images"] = [[s.image] for _, s in pairs]
         inputs = processor(text=prompts_text, padding=True, return_tensors="pt", **image_args)
         gen_kwargs: dict = dict(max_new_tokens=self.max_new_tokens)
-        if not image_args:
+        if not image_args or self.input_modality == "image":
             gen_kwargs["do_sample"] = self.do_sample
         if self.do_sample:
             gen_kwargs.update(do_sample=True, top_k=0, top_p=0.95)

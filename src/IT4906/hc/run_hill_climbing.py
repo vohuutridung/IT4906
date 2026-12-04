@@ -46,7 +46,7 @@ metrics. Do not use test data or invent patient-specific findings."""
 def optimize(cfg: dict, prompt_file: Path, out_dir: Path) -> dict:
     from ..de.artifacts import write_json
     from ..de.data import PROMPT_RENDER_VERSION
-    from ..de.fitness import FitnessEvaluator, check_metric_dependencies
+    from ..de.fitness import check_metric_dependencies, make_fitness_evaluator
     from ..de.prompt_search import evaluate_prompt, fingerprint, optimizer_client, optimizer_identity, prepare_validation
     from ..de.run_de import set_seed
     from ..de.target_llm import TargetLLM, resolve_target_config, target_result_config
@@ -59,7 +59,7 @@ def optimize(cfg: dict, prompt_file: Path, out_dir: Path) -> dict:
     prompts = [line.strip() for line in prompt_file.read_text(encoding="utf-8").splitlines() if line.strip()]
     if not prompts:
         raise ValueError(f"Pool prompt rỗng: {prompt_file}")
-    check_metric_dependencies()
+    check_metric_dependencies(cfg["fitness"])
     seed = int(cfg.get("seed", 5))
     set_seed(seed)
     initial_index = hc_cfg.get("initial_prompt_index")
@@ -108,7 +108,7 @@ def optimize(cfg: dict, prompt_file: Path, out_dir: Path) -> dict:
     write_json(state_path, state)
     cache_dir = out_dir / "cache" / fingerprint({"target": target_result_config(target_cfg), "data": data})
     target = TargetLLM(target_cfg, str(cache_dir))
-    metric = FitnessEvaluator(cfg["fitness"], str(cache_dir))
+    metric = make_fitness_evaluator(cfg["fitness"], str(cache_dir), data=data)
     refs = [s.reference for s in samples]
 
     def save_state():

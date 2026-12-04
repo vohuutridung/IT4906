@@ -21,9 +21,9 @@ from uuid import uuid4
 import numpy as np
 
 from .artifacts import write_json
-from .data import DEFAULT_DATASET_ID, PROMPT_RENDER_VERSION, Sample, render_prompt, task_samples
+from .data import DEFAULT_DATASET_ID, PROMPT_RENDER_VERSION, Sample, held_out_window, render_prompt, task_samples
 from .evolution_llm import INSTRUCTION_TEMPLATE, EvolutionLLM, parse_final_prompt
-from .fitness import FitnessEvaluator, check_metric_dependencies
+from .fitness import check_metric_dependencies, make_fitness_evaluator
 from .progress import progress_stage
 from .target_llm import TargetLLM, resolve_target_config, target_result_config
 
@@ -83,19 +83,21 @@ class DERunner:
             raise ValueError(f"initial_mode '{initial_mode}' không hợp lệ. Chọn {', '.join(INITIAL_MODES)}.")
         if self.N < 1 or (self.T > 0 and self.N < 4):
             raise ValueError("population_size phải dương và cần ít nhất 4 prompt khi chạy thế hệ DE.")
-        check_metric_dependencies()
+        check_metric_dependencies(cfg["fitness"])
         self.donor_random: bool = bool(cfg["de"].get("donor_random", False))
 
         data_cfg = cfg["data"]
         dataset_dir = data_cfg.get("dataset_dir")
         dataset_id = data_cfg.get("dataset_id", DEFAULT_DATASET_ID)
         split = data_cfg.get("split", "val")
-        if split == data_cfg.get("test_split", "test"):
-            raise ValueError("Dev and held-out test splits must differ.")
+        num_samples = int(data_cfg.get("num_samples", 200))
+        held_out_window(data_cfg, num_samples)
         evolution_cfg = cfg["evolution_llm"]
         target_cfg = resolve_target_config(cfg["target_llm"], evolution_cfg)
         source = {"parquet": str(Path(dataset_dir).resolve())} if dataset_dir else {"hub": dataset_id}
         cache_identity = {"source": source, "split": split}
+        if "image_column" in data_cfg:
+            cache_identity["image_column"] = data_cfg["image_column"]
         target_identity = target_result_config(target_cfg)
         sampling_gpus = target_identity.get("num_gpus")
         if sampling_gpus is not None:
@@ -105,17 +107,16 @@ class DERunner:
         data_key = json.dumps(cache_identity, sort_keys=True)
         data_fingerprint = hashlib.sha1(data_key.encode("utf-8")).hexdigest()[:10]
         cache_dir = str(self.out_dir / "cache" / data_fingerprint)
-        num_samples = int(data_cfg.get("num_samples", 200))
         with progress_stage(f"[data] đọc tối đa {num_samples} mẫu, source={dataset_dir or dataset_id} split={split}"):
             self.samples: list[Sample] = list(task_samples(data_cfg, split, num_samples))
         if not self.samples:
             raise ValueError(f"Empty dev split: {split}")
         self.target = TargetLLM(target_cfg, cache_dir)
-        self.fitness = FitnessEvaluator(cfg["fitness"], cache_dir)
+        self.fitness = make_fitness_evaluator(cfg["fitness"], cache_dir, data=data_cfg)
         with progress_stage(f"[evolution] khởi tạo provider={evolution_cfg.get('provider', 'openai')}"):
             self.evolution = EvolutionLLM(evolution_cfg)
 
-        self.evaluated: dict[str, dict] = {}  # prompt -> {"fitness", "bertscore_f1", "rougeL_f1"}
+        self.evaluated: dict[str, dict] = {}
         self.history: list[dict] = []
         self.checkpoint_path = self.out_dir / "checkpoint.json"
         self.effective_config = {

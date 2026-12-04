@@ -52,15 +52,14 @@ def optimizer_identity(cfg: dict) -> dict:
 
 
 def prepare_validation(data: dict, default_limit: int):
-    """Keep text examples in memory. Reload medical images one batch at a time."""
-    from .data import task_samples
+    """Keep text examples in memory and reload images one batch at a time."""
+    from .data import held_out_window, task_samples
 
     limit = data.get("num_samples", default_limit)
     if limit is not None and (type(limit) is not int or limit < 1):
         raise ValueError("data.num_samples must be positive or null.")
     split = data.get("split", "val")
-    if split == data.get("test_split", "test"):
-        raise ValueError("Dev and held-out test splits must differ.")
+    held_out_window(data, limit)
 
     def read_samples():
         return task_samples(data, split, limit)

@@ -1,0 +1,32 @@
+description: classifying English movie-review sentiment as negative or positive and returning one label
+data:
+  dataset_id: stanfordnlp/sst2
+  dataset_dir: null
+  split: train
+  num_samples: 50
+  test_split: validation
+  input_column: sentence
+  reference_column: label
+  label_names: [negative, positive]
+
+prompt_pool:
+  human: data/sst2/prompts.txt
+  gpt: data/sst2/prompts_auto.txt
+
+target_llm:
+  provider: local
+  models:
+    openai: Qwen2.5-3B-Instruct
+    local: Qwen/Qwen2.5-3B-Instruct
+  input_modality: text
+  batch_size: 4
+  num_gpus: 1
+  dtype: bfloat16
+  max_new_tokens: 32
+  do_sample: false
+
+fitness:
+  kind: classification
+
+evaluation:
+  include_bleu: false
