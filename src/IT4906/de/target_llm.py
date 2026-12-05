@@ -51,7 +51,7 @@ def target_result_config(cfg: dict) -> dict:
     """Phần cấu hình ảnh hưởng đến kết quả sinh và cache."""
     if cfg.get("provider") == "openai":
         return {
-            **{k: cfg[k] for k in ("system_prompt", "input_modality") if k in cfg},
+            **{k: cfg[k] for k in ("system_prompt", "input_modality", "output_instruction") if k in cfg},
             "provider": "openai",
             "model_id": cfg["model_id"],
             "endpoint_fingerprint": cfg["endpoint_fingerprint"],
@@ -81,6 +81,7 @@ class TargetLLM:
         self.input_modality = cfg.get("input_modality")
         self.text_only = self.input_modality == "text"
         self.system_prompt = cfg.get("system_prompt", None if self.text_only else SYSTEM_PROMPT)
+        self.output_instruction = cfg.get("output_instruction")
         self.chat_template_kwargs = cfg.get("chat_template_kwargs", {})
         self.max_new_tokens: int = int(cfg.get("max_new_tokens", 128))
         self.do_sample: bool = bool(cfg.get("do_sample", False))  # greedy mặc định cho eval
@@ -108,7 +109,7 @@ class TargetLLM:
                 "max_new_tokens": self.max_new_tokens,
                 "num_gpus": self._workers,
             }
-            for key in ("system_prompt", "chat_template_kwargs", "input_modality"):
+            for key in ("system_prompt", "chat_template_kwargs", "input_modality", "output_instruction"):
                 if key in cfg:
                     generation_cfg[key] = cfg[key]
             generation_cfg = target_result_config(generation_cfg)
@@ -236,6 +237,8 @@ class TargetLLM:
         if self.system_prompt:
             system = self.system_prompt if for_api else [{"type": "text", "text": self.system_prompt}]
             messages.append({"role": "system", "content": system})
+        if self.output_instruction:
+            prompt = f"{prompt}\n\n{self.output_instruction}"
         content = prompt
         if sample.image is not None:
             if for_api:

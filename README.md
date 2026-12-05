@@ -50,6 +50,8 @@ Dùng `--task` để chọn một profile trong `configs/tasks/`. Runner ghép p
 
 Phân loại chấm dự đoán sau khi chuẩn hóa nhãn và tính Macro-F1 trên toàn bộ các lớp. Output rỗng hoặc không xác định được một nhãn hợp lệ tính là sai. Flickr30k chấm mỗi ảnh với cả năm caption tham chiếu bằng bộ metric COCO. Các metric lưu theo thang gốc của thư viện. Chạy `--mode setup` để cài dependency và kiểm tra `java -version` trước khi chạy Flickr30k.
 
+AG News thêm yêu cầu trả đúng một nhãn sau nội dung bài báo, áp dụng cho mọi prompt ở dev và test. 50 dòng `train` đầu trong bản dataset đã chọn đều thuộc nhãn `Business`, nên Accuracy trên dev đo khả năng phân loại các mẫu Business của tập này.
+
 ```bash
 bash deployment/kaggle/run.sh --mode smoke --task flickr30k --evolution-model-id Qwen3.5-9B
 bash deployment/kaggle/run.sh --mode evolve --task flickr30k --evolution-model-id Qwen3.5-9B

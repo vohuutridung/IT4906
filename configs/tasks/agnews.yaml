@@ -19,6 +19,9 @@ target_llm:
     openai: Qwen2.5-3B-Instruct
     local: Qwen/Qwen2.5-3B-Instruct
   input_modality: text
+  output_instruction: >-
+    Return exactly one label from World, Sports, Business, or Tech.
+    Output only the label, without an explanation or any other text.
   batch_size: 4
   num_gpus: 1
   dtype: bfloat16

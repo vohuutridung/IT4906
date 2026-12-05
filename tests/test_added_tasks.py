@@ -10,9 +10,11 @@ from PIL import Image
 
 from IT4906.config import load_config
 from IT4906.de.artifacts import write_json
-from IT4906.de.data import held_out_window, task_samples
+from IT4906.de.data import Sample, held_out_window, render_prompt, task_samples
+from IT4906.de.de_loop import run_fingerprint
 from IT4906.de.evaluate_de import evaluate
 from IT4906.de.fitness import make_fitness_evaluator
+from IT4906.de.target_llm import TargetLLM, resolve_target_config
 
 
 class AddedTaskTests(unittest.TestCase):
@@ -38,6 +40,24 @@ class AddedTaskTests(unittest.TestCase):
             scores = scorer.score("Classify.", ['**Topic: Tech**', '"SPORTS".', "World or Business", ""],
                                   ["Sci/Tech", "Sports", "World", "Business"])
         self.assertEqual(scores, {"accuracy": 0.5, "macro_f1": 0.5, "fitness": 0.5})
+
+    def test_agnews_label_format_changes_model_input_and_invalidates_old_run(self):
+        cfg = load_config(task="agnews")
+        target_cfg = resolve_target_config(cfg["target_llm"])
+        old_target_cfg = {k: v for k, v in target_cfg.items() if k != "output_instruction"}
+        sample = Sample(0, {}, None, "Business", text="Stock prices fell today.")
+        prompt = render_prompt("Give the main topic, then choose a category.", sample)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(TargetLLM, "_load_local"):
+            target = TargetLLM(target_cfg, tmp)
+            old_target = TargetLLM(old_target_cfg, tmp)
+            self.assertNotEqual(target.cache_path, old_target.cache_path)
+            for for_api in (False, True):
+                message, = target._messages(prompt, sample, for_api=for_api)
+                self.assertEqual(message["content"], f"{prompt}\n\n{target_cfg['output_instruction']}")
+
+        self.assertNotEqual(run_fingerprint({**cfg, "target_llm": target_cfg}),
+                            run_fingerprint({**cfg, "target_llm": old_target_cfg}))
 
     def test_flickr_holdout_rejects_overlapping_dev(self):
         data = load_config(task="flickr30k")["data"]

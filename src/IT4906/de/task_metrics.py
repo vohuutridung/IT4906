@@ -37,6 +37,7 @@ class ClassificationFitness(CachedFitness):
         predictions = [self.label_lookup.get(_label_key(text)) for text in cands]
         ref_counts = Counter(refs)
         pred_counts = Counter(predictions)
+        print(f"{progress} nhãn hợp lệ={len(refs) - pred_counts[None]}/{len(refs)}", flush=True)
         hits = Counter(ref for pred, ref in zip(predictions, refs, strict=True) if pred == ref)
         accuracy = sum(hits.values()) / len(refs)
         totals = [2 * hits[label] / (ref_counts[label] + pred_counts[label])
