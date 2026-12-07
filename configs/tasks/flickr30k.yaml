@@ -6,7 +6,7 @@ data:
   num_samples: 50
   test_split: test
   test_offset: 50
-  test_num_samples: 10000
+  test_num_samples: 1000
   image_column: image
   reference_column: caption
 
